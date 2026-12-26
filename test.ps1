@@ -125,6 +125,10 @@ try {
     Test-Names '-e: exactly' (Names q7 -e) 'q7 list bytes'
     Test-Names '-e: * and ? are plain' (Names 'a*q7?b' -e) 'literal'
     Test-Names '-c: same case' (Names Q7 -c) 'Q7_ip'
+    & $exe KEY_X567 "$key\KEY_X567" -k -c *> $null
+    Test-That '-c: the case of the key, not as typed' ($LASTEXITCODE -eq 1)
+    $list = (& $exe key_x567 "$key\KEY_X567".ToUpper() -k -c 2>$null) -join "`n"
+    Test-That '-c finds a key typed in another case' ($list.Contains('winreggrab_test\key_x567\sub'))
     Test-Names '-t with a pattern' (Names 'q7*' -d -t) 'list'
     Test-Names 'text with a space' (Names 'q7 23') 'space'
     Test-Names '-x skips a key' (Names q7 -x "$key\compare\q7key") 'q7 Q7_ip q7a my_q7 literal space list bytes'
@@ -154,6 +158,12 @@ try {
     Test-That '-x knows the other name of HKCC' ($LASTEXITCODE -eq 1)
     & $exe '*' HKLM\SOFTWARE\Classes\WOW6432Node\CLSID -k -x HKLM\SOFTWARE\WOW6432Node\Classes\CLSID *> $null
     Test-That '-x knows the other name of the 32-bit classes' ($LASTEXITCODE -eq 1)
+    foreach ($pair in ('HKCU\Software', 'HKCU'), ('HKCU\Software\Classes', 'HKCU'),
+                      ('HKLM\SOFTWARE\Classes\WOW6432Node\CLSID', 'HKLM\SOFTWARE\WOW6432Node'),
+                      ('HKU\.DEFAULT\Software', 'HKU\S-1-5-18'), ('HKU\S-1-5-18\Software', 'HKU\.DEFAULT')) {
+        & $exe '*' $pair[0] -k -x $pair[1] *> $null
+        Test-That "-x $($pair[1]) skips $($pair[0])" ($LASTEXITCODE -eq 1)
+    }
     & $exe x567 HKCR\.txt -x HKLM\SOFTWARE\Classes\.txt *> $null
     Test-That '-x with another root in HKCR: exit 2' ($LASTEXITCODE -eq 2)
     & $exe '*' HKCR\.txt -x HKCR\.txt *> $null

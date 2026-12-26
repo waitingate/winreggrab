@@ -15,6 +15,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // Stops MinGW from turning x567* into file names.
@@ -27,7 +28,7 @@ using std::to_wstring;
 using std::wstring;
 using Number = unsigned long long;
 
-const wchar_t kVersion[] = L"winreggrab 2.1.1\n";
+const wchar_t kVersion[] = L"winreggrab 2.1.2\n";
 
 const wchar_t kHelp[] =
     L"winreggrab TEXT [KEY] [options]\n"
@@ -38,17 +39,22 @@ const wchar_t kHelp[] =
     L"  winreggrab x567*                 starts with x567 (* any text, ? one letter)\n"
     L"  winreggrab x567 HKCU\\Software    search one key\n"
     L"\n"
+    L"Where to look (everywhere, if you don't say):\n"
     L"  -k       key names\n"
     L"  -v       value names\n"
-    L"  -d       data (default: all three)\n"
-    L"  -e       exact match\n"
-    L"  -c       match case\n"
-    L"  -t       skip binary data\n"
-    L"  -x KEY   skip a key\n"
-    L"  -s       save to a .reg file\n"
-    L"  -o FILE  save to FILE (.txt: as a list)\n"
-    L"  -u       list unreadable keys\n"
-    L"  -a       read protected keys (administrator)\n";
+    L"  -d       data\n"
+    L"  -t       not in binary data\n"
+    L"  -x KEY   not in this key\n"
+    L"  -a       protected keys too (run it as administrator)\n"
+    L"\n"
+    L"How to compare:\n"
+    L"  -e       the whole name or data, exactly\n"
+    L"  -c       upper and lower case are different\n"
+    L"\n"
+    L"What to do with it:\n"
+    L"  -s       save to a .reg file in this folder\n"
+    L"  -o FILE  save to FILE, as a plain list if it ends in .txt\n"
+    L"  -u       show which keys couldn't be read\n";
 
 enum ExitCode { kFound = 0, kNothing = 1, kFailed = 2 };
 
@@ -74,7 +80,7 @@ wstring printable(wstring s) {
 }
 
 wstring joinPath(const wstring& a, const wstring& b) {
-    return a.empty() ? b : a + L"\\" + b;
+    return a.empty() ? b : b.empty() ? a : a + L"\\" + b;
 }
 
 // Is path the key top, or below it? Both in upper case.
@@ -169,7 +175,7 @@ void enableBackupRight() {
              GetLastError() == ERROR_SUCCESS;
         CloseHandle(token);
     }
-    if (!ok) throw Error{L"-a needs administrator rights"};
+    if (!ok) throw Error{L"-a only works in a window opened as administrator."};
     backupRight = true;
 }
 
@@ -252,6 +258,40 @@ bool parseKey(wstring key, Node& node) {
     return false;
 }
 
+// Those it could read, if there is an error.
+std::vector<wstring> subkeyNames(HKEY key, LSTATUS* error = nullptr) {
+    std::vector<wstring> names;
+    for (DWORD i = 0;; ++i) {
+        wchar_t name[256];
+        DWORD length = 256;
+        const LSTATUS e = RegEnumKeyExW(key, i, name, &length, nullptr, nullptr, nullptr, nullptr);
+        if (!e) {
+            names.emplace_back(name, length);
+            continue;
+        }
+        if (error) *error = e == ERROR_NO_MORE_ITEMS ? ERROR_SUCCESS : e;
+        return names;
+    }
+}
+
+// The path with its letters as the registry has them.
+wstring storedPath(HKEY root, const wstring& path) {
+    wstring stored;
+    for (size_t i = 0, end; i < path.size(); i = end + 1) {
+        end = std::min(path.find(L'\\', i), path.size());
+        wstring name = path.substr(i, end - i);
+        RegKey parent;
+        if (!parent.open(root, stored))
+            for (const wstring& other : subkeyNames(parent.get()))
+                if (upper(other) == upper(name)) {
+                    name = other;
+                    break;
+                }
+        stored = joinPath(stored, name);
+    }
+    return stored;
+}
+
 // What CurrentControlSet points to, such as CONTROLSET001.
 wstring currentControlSet() {
     DWORD number = 0, size = sizeof number;
@@ -285,7 +325,11 @@ class Excluded {
 public:
     void add(const Node& node) {
         const wstring full = upper(node.fullPath());
-        keys_.push_back(oneName(full));
+        const wstring key = oneName(full);
+        keys_.push_back(key);
+        // a key below this one can have its other name outside: HKCU\Software\Classes
+        for (const auto& [from, to] : renames_)
+            if (isInside(from, key)) keys_.push_back(to);
         if (node.root->handle != HKEY_CLASSES_ROOT) return;
         // HKCR shows these two as one
         const wstring rest = full.substr(wcslen(node.root->longName));
@@ -302,24 +346,39 @@ public:
 
 private:
     wstring oneName(wstring path) const {
-        const auto rename = [&](const wstring& from, const wstring& to) {
+        for (const auto& [from, to] : renames_)
             if (isInside(path, from)) path = to + path.substr(from.size());
-        };
-        const wstring system = L"HKEY_LOCAL_MACHINE\\SYSTEM\\";
-        rename(L"HKEY_CURRENT_USER", user_);
-        rename(user_ + L"\\SOFTWARE\\CLASSES", user_ + L"_CLASSES");
-        rename(system + controlSet_, system + L"CURRENTCONTROLSET");
-        const wstring profiles = system + L"CURRENTCONTROLSET\\HARDWARE PROFILES\\";
-        rename(L"HKEY_CURRENT_CONFIG", profiles + L"CURRENT");
-        rename(profiles + L"0001", profiles + L"CURRENT"); // the only one since Windows 7
-        rename(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432NODE\\CLASSES",
-               L"HKEY_LOCAL_MACHINE\\SOFTWARE\\CLASSES\\WOW6432NODE");
         return path;
     }
 
+    // In this order: a later one can apply to the result of an earlier one.
+    std::vector<std::pair<wstring, wstring>> makeRenames() const {
+        const wstring system = L"HKEY_LOCAL_MACHINE\\SYSTEM\\";
+        const wstring profiles = system + L"CURRENTCONTROLSET\\HARDWARE PROFILES\\";
+        std::vector<std::pair<wstring, wstring>> renames = {{L"HKEY_CURRENT_USER", user_}};
+        const wstring classes = L"_CLASSES"; // every signed-in user has such a key
+        for (const wstring& name : subkeyNames(HKEY_USERS)) {
+            const wstring key = L"HKEY_USERS\\" + upper(name);
+            if (key.size() <= classes.size()) continue;
+            const size_t end = key.size() - classes.size();
+            if (key.compare(end, classes.size(), classes) == 0)
+                renames.push_back({key.substr(0, end) + L"\\SOFTWARE\\CLASSES", key});
+        }
+        renames.insert(renames.end(), {
+            {L"HKEY_USERS\\S-1-5-18", L"HKEY_USERS\\.DEFAULT"},
+            {system + currentControlSet(), system + L"CURRENTCONTROLSET"},
+            {L"HKEY_CURRENT_CONFIG", profiles + L"CURRENT"},
+            {profiles + L"0001", profiles + L"CURRENT"}, // the only one since Windows 7
+            {L"HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432NODE\\CLASSES",
+             L"HKEY_LOCAL_MACHINE\\SOFTWARE\\CLASSES\\WOW6432NODE"},
+        });
+        return renames;
+    }
+
     std::vector<wstring> keys_;
-    wstring user_ = upper(currentUserKey());
-    wstring controlSet_ = currentControlSet();
+    const wstring user_ = upper(currentUserKey());
+    // Made once, contains() runs for every key. After user_, which it uses.
+    const std::vector<std::pair<wstring, wstring>> renames_ = makeRenames();
 };
 
 struct Value {
@@ -566,6 +625,11 @@ public:
             Node next = node;
             next.path = joinPath(node.path, name);
             if (search_.excluded.contains(next)) continue;
+            // Windows would cut the name at the zero and open another key, or this one again
+            if (name.find(L'\0') != wstring::npos) {
+                out.unreadable.push_back(next.fullPath());
+                continue;
+            }
             RegKey child;
             LSTATUS e = child.open(key, name, REG_OPTION_OPEN_LINK);
             if (!e && child.isLink()) {
@@ -637,19 +701,10 @@ private:
     }
 
     static std::vector<wstring> childNames(const Node& node, HKEY key, Result& out) {
-        std::vector<wstring> names;
-        for (DWORD i = 0;; ++i) {
-            wchar_t name[256];
-            DWORD length = 256;
-            const LSTATUS e =
-                RegEnumKeyExW(key, i, name, &length, nullptr, nullptr, nullptr, nullptr);
-            if (!e) {
-                names.emplace_back(name, length);
-                continue;
-            }
-            if (e != ERROR_NO_MORE_ITEMS) out.unreadable.push_back(node.fullPath());
-            return names;
-        }
+        LSTATUS e;
+        std::vector<wstring> names = subkeyNames(key, &e);
+        if (e) out.unreadable.push_back(node.fullPath());
+        return names;
     }
 
     const Search& search_;
@@ -743,9 +798,9 @@ public:
                               FILE_ATTRIBUTE_NORMAL, nullptr);
         const DWORD e = GetLastError();
         if (!isOpen())
-            throw Error{e == ERROR_FILE_EXISTS ? path_ + L" already exists"
-                                               : L"can't create " + path_ + L" (error " +
-                                                     to_wstring(e) + L")"};
+            throw Error{e == ERROR_FILE_EXISTS
+                            ? path_ + L" is already there. Pick another name."
+                            : L"Can't create " + path_ + L" (error " + to_wstring(e) + L")."};
         deletes_ = deleteOnClose(true);
         write(isList_ ? L"\xFEFF" : kRegHeader);
     }
@@ -765,12 +820,12 @@ public:
         }
         if (ok) return;
         drop();
-        throw Error{L"can't write " + path_};
+        throw Error{L"Can't write to " + path_ + L". Is the disk full?"};
     }
 
     void keep() {
         if (!FlushFileBuffers(handle_) || (deletes_ && !deleteOnClose(false)))
-            throw Error{L"can't write " + path_};
+            throw Error{L"Can't write to " + path_ + L". Is the disk full?"};
         CloseHandle(handle_);
         handle_ = INVALID_HANDLE_VALUE;
         print(L"Saved: " + path_ + L"\n");
@@ -814,10 +869,11 @@ Options parseArguments(const std::vector<wstring>& args) {
             if (!haveText)
                 o.text = a;
             else if (!parseKey(a, ignored))
-                throw Error{L"\"" + a + L"\" is not a key. Need quotes? winreggrab \"" + o.text +
+                throw Error{L"\"" + a + L"\" is not a registry key. If it belongs to the " +
+                            (o.key.empty() ? L"text" : L"key") + L", use quotes: winreggrab \"" + o.text +
                             (o.key.empty() ? L" " : L"\" \"" + o.key + L" ") + a + L"\""};
             else if (!o.key.empty())
-                throw Error{L"one key at a time"};
+                throw Error{L"It can only search one key at a time."};
             else
                 o.key = a;
             haveText = true;
@@ -837,7 +893,7 @@ Options parseArguments(const std::vector<wstring>& args) {
                 case L'o':
                     if (n + 1 < a.size() || i + 1 == args.size() || args[i + 1].empty())
                         throw Error{wstring(L"-") + a[n] +
-                                    (a[n] == L'x' ? L" needs a key" : L" needs a file name")};
+                                    (a[n] == L'x' ? L" needs a key after it." : L" needs a file name after it.")};
                     ++i;
                     if (a[n] == L'x')
                         o.skip.push_back(args[i]);
@@ -845,7 +901,7 @@ Options parseArguments(const std::vector<wstring>& args) {
                         o.file = args[i];
                     n = a.size();
                     break;
-                default: throw Error{L"unknown option " + a + L", see -h"};
+                default: throw Error{L"There is no option " + a + L". winreggrab -h shows them all."};
             }
         }
     }
@@ -863,7 +919,11 @@ std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
     }
     RegKey key;
     parseKey(o.key, node);
-    if (key.open(node.root->handle, node.path)) throw Error{L"can't open " + o.key};
+    if (const LSTATUS e = key.open(node.root->handle, node.path))
+        throw Error{L"Can't open " + o.key +
+                    (e == ERROR_FILE_NOT_FOUND ? L". Is it spelled right?"
+                                               : L" (error " + to_wstring(e) + L").")};
+    node.path = storedPath(node.root->handle, node.path); // -c compares it
 
     // Inside a matching key everything matches.
     Node parent = node;
@@ -879,7 +939,7 @@ std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
         !isInside(upper(node.path), L"SOFTWARE\\WOW6432NODE")) {
         const wstring other = twin + node.path.substr(top.size());
         if (!key.open(HKEY_LOCAL_MACHINE, other, REG_OPTION_OPEN_LINK) && !key.isLink())
-            print(L"32-bit copy not searched: HKLM\\" + other + L"\n");
+            print(L"32-bit programs have their own copy, not searched now: HKLM\\" + other + L"\n");
     }
     return starts;
 }
@@ -887,27 +947,26 @@ std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
 // asking: started by double-click. Asks before saving, and saves next to the program because the
 // current folder can be System32.
 ExitCode run(const Options& o, bool asking) {
-    if (o.text.empty()) throw Error{L"no text to search for"};
+    if (o.text.empty()) throw Error{L"What should it search for? Give it a text."};
     if (o.protectedKeys) enableBackupRight();
 
     const bool isList = o.file.size() > 4 && upper(o.file.substr(o.file.size() - 4)) == L".TXT";
     const bool wantReg = asking || o.save || (!o.file.empty() && !isList);
     Search search = {Matcher(o), Excluded(), !o.key.empty(), wantReg,
                      !isList && isConsole(STD_OUTPUT_HANDLE)};
-    Node start;
-    const bool inClasses = parseKey(o.key, start) && start.root->handle == HKEY_CLASSES_ROOT;
+    const std::vector<Node> starts = findStarts(o, search.matcher);
+    const bool inClasses = starts[0].root->handle == HKEY_CLASSES_ROOT;
     for (const wstring& skip : o.skip) {
         Node node;
         RegKey key;
         if (!parseKey(skip, node) ||
             key.open(node.root->handle, node.path) == ERROR_FILE_NOT_FOUND)
-            throw Error{L"no such key: " + skip};
+            throw Error{L"Can't skip " + skip + L", there is no such key."};
         // HKCR mixes HKLM and HKCU, so their names don't say what to skip
         if (inClasses && node.root->handle != HKEY_CLASSES_ROOT)
-            throw Error{L"in HKCR, -x needs an HKCR key"};
+            throw Error{L"When you search in HKCR, the key after -x has to be in HKCR too."};
         search.excluded.add(node);
     }
-    const std::vector<Node> starts = findStarts(o, search.matcher);
 
     // Created first: a bad path fails now, not after the search.
     OutputFile reg(false), list(true);
@@ -915,7 +974,7 @@ ExitCode run(const Options& o, bool asking) {
         try {
             reg.create(joinPath(programFolder(), defaultName(o.text)));
         } catch (const Error& e) {
-            print(L"Can't save: " + e.text + L"\n");
+            print(e.text + L"\nIt will search, but you can't save the result.\n");
         }
     } else if (wantReg) {
         reg.create(o.file.empty() || isList ? defaultName(o.text) : o.file);
@@ -941,7 +1000,7 @@ ExitCode run(const Options& o, bool asking) {
             reg.write(r.reg);
         } catch (const Error& e) {
             if (!asking) throw;
-            print(L"Can't save: " + e.text + L"\n"); // still show the matches
+            print(e.text + L"\nNothing is saved, but here are the matches.\n");
         }
         list.write(r.list);
         print(r.list, STD_OUTPUT_HANDLE);
@@ -969,8 +1028,8 @@ ExitCode run(const Options& o, bool asking) {
         save = reg.isOpen() && savable && upper(ask(L"Save? (y/N) ").substr(0, 1)) == L"Y";
     if (save && savable) reg.keep();
     if (save && unsavable)
-        throw Error{count(unsavable, L"value") + L" not saved: control character in the name"};
-    if (!wantReg && !isList) print(L"Add -s to save.\n");
+        throw Error{count(unsavable, L"value") + L" not saved, a .reg file can't hold the name."};
+    if (!wantReg && !isList) print(L"To save this, run it again with -s.\n");
     return kFound;
 }
 
@@ -991,9 +1050,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         code = run(o, asking);
     } catch (const Error& e) {
-        print(L"Error: " + e.text + L"\n");
+        print(e.text + L"\n");
     } catch (const std::bad_alloc&) {
-        print(L"Error: out of memory, try a longer text or one key\n");
+        print(L"Too many matches, the memory is full. Try a longer text, or search one key.\n");
     }
     DWORD ids[2];
     if (asking && GetConsoleProcessList(ids, 2) == 1) // our own window, it would close now

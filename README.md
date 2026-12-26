@@ -1,7 +1,9 @@
 # winreggrab
 
-Searches the Windows registry and saves what you find to a .reg file.
-Double-click that file to put the values back.
+Regedit's search stops at every match and makes you press F3 for the next
+one. This one searches the whole registry in one go, shows everything it
+found, and can save it all to a .reg file. Double-click that file later and
+the values are back.
 
 Period: 2026-12-26 .. now
 
@@ -24,13 +26,17 @@ Period: 2026-12-26 .. now
     winreggrab x567 HKCU\Software    search one key
     winreggrab x567 -x HKCR\CLSID    skip a key
 
-Where to look. Combine them as you like: -v -d or -vd. Default is all three.
+Or double-click winreggrab.exe, type the text, and answer y if you want to
+save what it found.
+
+It looks in key names, value names and data. To look in only some of them
+(-v -d and -vd are the same):
 
     -k    key names
     -v    value names
     -d    data
 
-What matches:
+What you type, and what it finds:
 
     x567       x567, my_x567_ip, X567
     x567*      x567, x567_ip
@@ -39,38 +45,49 @@ What matches:
     x567 -e    x567, X567
     x567 -c    x567, my_x567, not X567
 
+The rest:
+
     -t    skip binary data
     -u    list the keys it can't read
-    -a    read protected keys, as administrator. They can hold passwords.
+    -a    read protected keys too (run it as administrator)
 
-Or double-click it, type the text, and answer y to save.
-
-Exit code: 0 found, 1 nothing found, 2 error.
-
-
-## Details
-
-    - A matching key is saved whole, with its subkeys. A matching value is
-      saved alone.
-    - * ? and -e look at the whole name or data. x567* won't find
-      C:\Tools\x567.
-    - Numbers match whole: 8080 or 0x1f90, not 80.
-    - A text with a backslash, like Software\Dell, also finds key paths.
-    - It never changes the registry, and never overwrites a file.
+For scripts, the exit code is 0 if it found something, 1 if not, 2 if
+something went wrong.
 
 
-## Before you import
+## Good to know
 
-    - Read the .reg file first. It overwrites current values.
-    - It doesn't delete values added later, or restore permissions.
-    - Settings of the current user are saved under HKEY_USERS\S-1-5-...,
-      for this PC only. Search HKCU to get a file for another PC.
-    - Settings of other users are only there while they are signed in.
-    - The file can hold personal data. Don't publish it.
+It only reads the registry, and it won't overwrite a file that is already
+there.
+
+If the name of a key matches, the whole key is saved with everything below
+it. If only a value matches, just that value is saved.
+
+With * or ? or -e the text has to fit the whole name or the whole data, so
+x567* won't find C:\Tools\x567. Plain x567 will.
+
+Numbers have to match whole as well: 8080 and 0x1f90 find the same value, 80
+doesn't. A text with a backslash, like Software\Dell, is also compared with
+the paths of keys.
+
+
+## Before you import a .reg file
+
+Read it first. Importing overwrites the values you have now. It doesn't
+remove values that were added since, and it doesn't bring back permissions.
+
+A full search saves your own settings under HKEY_USERS\S-1-5-..., which only
+fits this PC. If the file is for another PC, search HKCU instead. Settings of
+other users are found only while they are signed in.
+
+Look through the file before you give it to anyone. It can hold personal
+data, and with -a even passwords.
 
 
 ## History
 
+2026-12-27  2.1.2: clearer help and messages. More fixes for -x, one for -c,
+            and a crash on keys with a hidden zero in the name.
 2026-12-27  2.1.1: fixes for -x and for the save question.
 2026-12-27  2.1.0: smaller. Only short options, shorter text.
 2026-12-27  2.0.1: finds numbers, saves lists.
