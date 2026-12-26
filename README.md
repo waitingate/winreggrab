@@ -14,6 +14,7 @@ Period: 2026-12-26 .. now
     winreggrab.cpp    the source, C++17
     build.bat         builds it with MinGW-w64 (set GCC_DIR if needed)
     test.ps1          tests it on a throwaway key
+    LICENSE           MIT
 
 
 ## Use
