@@ -1,0 +1,4 @@
+# Build output, and search results: they hold personal data
+*.exe
+*.reg
+*.txt
