@@ -28,7 +28,7 @@ using std::to_wstring;
 using std::wstring;
 using Number = unsigned long long;
 
-const wchar_t kVersion[] = L"winreggrab 2.1.2\n";
+const wchar_t kVersion[] = L"winreggrab 2.1.3\n";
 
 const wchar_t kHelp[] =
     L"winreggrab TEXT [KEY] [options]\n"
@@ -303,21 +303,21 @@ wstring currentControlSet() {
     return buf;
 }
 
-// What HKCU points to: HKEY_USERS\S-1-5-...
-wstring currentUserKey() {
+// S-1-5-...
+wstring currentUserSid() {
     HANDLE token;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return L"";
     alignas(TOKEN_USER) BYTE buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
     DWORD size;
-    wchar_t* sid = nullptr;
-    wstring key;
+    wchar_t* text = nullptr;
+    wstring sid;
     if (GetTokenInformation(token, TokenUser, buf, sizeof buf, &size) &&
-        ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, &sid)) {
-        key = wstring(L"HKEY_USERS\\") + sid;
-        LocalFree(sid);
+        ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, &text)) {
+        sid = text;
+        LocalFree(text);
     }
     CloseHandle(token);
-    return key;
+    return sid;
 }
 
 // Keys to skip. A key can have two names, so compare under one.
@@ -376,7 +376,7 @@ private:
     }
 
     std::vector<wstring> keys_;
-    const wstring user_ = upper(currentUserKey());
+    const wstring user_ = L"HKEY_USERS\\" + upper(currentUserSid()); // what HKCU points to
     // Made once, contains() runs for every key. After user_, which it uses.
     const std::vector<std::pair<wstring, wstring>> renames_ = makeRenames();
 };
@@ -794,9 +794,12 @@ public:
         wchar_t full[32768];
         const DWORD n = GetFullPathNameW(path.c_str(), 32768, full, nullptr);
         path_ = n && n < 32768 ? full : path;
-        handle_ = CreateFileW(path_.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+        SECURITY_ATTRIBUTES security = {sizeof security, nullptr, FALSE};
+        if (backupRight) security.lpSecurityDescriptor = privateAccess();
+        handle_ = CreateFileW(path_.c_str(), GENERIC_WRITE | DELETE, 0, &security, CREATE_NEW,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
         const DWORD e = GetLastError();
+        LocalFree(security.lpSecurityDescriptor);
         if (!isOpen())
             throw Error{e == ERROR_FILE_EXISTS
                             ? path_ + L" is already there. Pick another name."
@@ -832,6 +835,18 @@ public:
     }
 
 private:
+    // Protected keys can hold passwords, and the folder may be open to everyone: only this user,
+    // administrators and the system get access. Free it with LocalFree.
+    static PSECURITY_DESCRIPTOR privateAccess() {
+        const wstring sid = currentUserSid();
+        const wstring access = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + sid + L")";
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        if (sid.empty() || !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                               access.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
+            throw Error{L"Can't protect the file from other users, so nothing is saved."};
+        return descriptor;
+    }
+
     void drop() {
         if (!isOpen()) return;
         CloseHandle(handle_);

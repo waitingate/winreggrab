@@ -81,11 +81,14 @@ fits this PC. If the file is for another PC, search HKCU instead. Settings of
 other users are found only while they are signed in.
 
 Look through the file before you give it to anyone. It can hold personal
-data, and with -a even passwords.
+data, and with -a even passwords. A file saved with -a can only be opened by
+you and by administrators (on NTFS drives). That doesn't cover a list you
+redirect with >, so use -o there.
 
 
 ## History
 
+2026-12-27  2.1.3: files saved with -a are closed to other users.
 2026-12-27  2.1.2: clearer help and messages. More fixes for -x, one for -c,
             and a crash on keys with a hidden zero in the name.
 2026-12-27  2.1.1: fixes for -x and for the save question.

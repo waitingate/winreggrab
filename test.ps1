@@ -217,6 +217,16 @@ try {
     }
     Test-That '-u names keys that cannot be read' ($list -match '1 key not readable' -and $list -match 'winreggrab_test\\other')
 
+    # only in a window opened as administrator
+    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
+        $private = Join-Path $dir 'private.reg'
+        & $exe x567 $key -a -o $private *> $null
+        $sddl = (Get-Acl $private).GetSecurityDescriptorSddlForm('Access')
+        Test-That '-a: other users cannot read the file' ($sddl.StartsWith('D:P') -and [regex]::Matches($sddl, '\(').Count -le 3 -and $sddl -notmatch ';;;(BU|WD|AU)\)')
+    } else {
+        "skip  -a: other users cannot read the file (needs administrator)"
+    }
+
     # closed in the middle of a search
     $cut = Join-Path $dir 'cut.reg'
     $p = Start-Process $exe "x567 -o `"$cut`"" -PassThru -WindowStyle Hidden
