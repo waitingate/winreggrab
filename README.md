@@ -71,6 +71,7 @@ Exit code: 0 found, 1 nothing found, 2 error.
 
 ## History
 
+2026-12-27  2.1.1: fixes for -x and for the save question.
 2026-12-27  2.1.0: smaller. Only short options, shorter text.
 2026-12-27  2.0.1: finds numbers, saves lists.
 2026-12-26  2.0.0: new name, was winregrp. New options.

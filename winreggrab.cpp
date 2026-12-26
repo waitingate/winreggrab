@@ -27,7 +27,7 @@ using std::to_wstring;
 using std::wstring;
 using Number = unsigned long long;
 
-const wchar_t kVersion[] = L"winreggrab 2.1.0\n";
+const wchar_t kVersion[] = L"winreggrab 2.1.1\n";
 
 const wchar_t kHelp[] =
     L"winreggrab TEXT [KEY] [options]\n"
@@ -145,6 +145,13 @@ wstring readLine() {
     return wstring(buf, n);
 }
 
+// Drops earlier key presses: an Enter during the search is no answer.
+wstring ask(const wchar_t* question) {
+    FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+    print(question);
+    return readLine();
+}
+
 // ---- registry ----
 
 bool backupRight = false; // -a
@@ -227,6 +234,10 @@ struct Node {
 
 // Takes HKCU\Software, HKCU:\Software and Computer\HKEY_CURRENT_USER\Software.
 bool parseKey(wstring key, Node& node) {
+    // Windows opens HKCU\\Software too, but the path would match nothing
+    key.erase(std::unique(key.begin(), key.end(),
+                          [](wchar_t a, wchar_t b) { return a == L'\\' && b == L'\\'; }),
+              key.end());
     if (upper(key.substr(0, 9)) == L"COMPUTER\\") key.erase(0, 9);
     while (!key.empty() && key.back() == L'\\') key.pop_back();
     const size_t slash = std::min(key.find(L'\\'), key.size());
@@ -298,6 +309,11 @@ private:
         rename(L"HKEY_CURRENT_USER", user_);
         rename(user_ + L"\\SOFTWARE\\CLASSES", user_ + L"_CLASSES");
         rename(system + controlSet_, system + L"CURRENTCONTROLSET");
+        const wstring profiles = system + L"CURRENTCONTROLSET\\HARDWARE PROFILES\\";
+        rename(L"HKEY_CURRENT_CONFIG", profiles + L"CURRENT");
+        rename(profiles + L"0001", profiles + L"CURRENT"); // the only one since Windows 7
+        rename(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432NODE\\CLASSES",
+               L"HKEY_LOCAL_MACHINE\\SOFTWARE\\CLASSES\\WOW6432NODE");
         return path;
     }
 
@@ -713,11 +729,7 @@ wstring programFolder() {
 class OutputFile {
 public:
     explicit OutputFile(bool isList) : isList_(isList) {}
-    ~OutputFile() {
-        if (!isOpen()) return;
-        CloseHandle(handle_);
-        if (!deletes_) DeleteFileW(path_.c_str());
-    }
+    ~OutputFile() { drop(); }
     OutputFile(const OutputFile&) = delete;
     OutputFile& operator=(const OutputFile&) = delete;
 
@@ -751,7 +763,9 @@ public:
         } else {
             ok = writeBytes(handle_, s.data(), s.size() * sizeof(wchar_t));
         }
-        if (!ok) throw Error{L"can't write " + path_};
+        if (ok) return;
+        drop();
+        throw Error{L"can't write " + path_};
     }
 
     void keep() {
@@ -763,6 +777,13 @@ public:
     }
 
 private:
+    void drop() {
+        if (!isOpen()) return;
+        CloseHandle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+        if (!deletes_) DeleteFileW(path_.c_str());
+    }
+
     bool deleteOnClose(bool on) {
         FILE_DISPOSITION_INFO info;
         info.DeleteFile = on;
@@ -794,7 +815,7 @@ Options parseArguments(const std::vector<wstring>& args) {
                 o.text = a;
             else if (!parseKey(a, ignored))
                 throw Error{L"\"" + a + L"\" is not a key. Need quotes? winreggrab \"" + o.text +
-                            L" " + a + L"\""};
+                            (o.key.empty() ? L" " : L"\" \"" + o.key + L" ") + a + L"\""};
             else if (!o.key.empty())
                 throw Error{L"one key at a time"};
             else
@@ -863,29 +884,34 @@ std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
     return starts;
 }
 
-// ask: started by double-click. Asks before saving, and saves next to the program because the
+// asking: started by double-click. Asks before saving, and saves next to the program because the
 // current folder can be System32.
-ExitCode run(const Options& o, bool ask) {
+ExitCode run(const Options& o, bool asking) {
     if (o.text.empty()) throw Error{L"no text to search for"};
     if (o.protectedKeys) enableBackupRight();
 
     const bool isList = o.file.size() > 4 && upper(o.file.substr(o.file.size() - 4)) == L".TXT";
-    const bool wantReg = ask || o.save || (!o.file.empty() && !isList);
+    const bool wantReg = asking || o.save || (!o.file.empty() && !isList);
     Search search = {Matcher(o), Excluded(), !o.key.empty(), wantReg,
                      !isList && isConsole(STD_OUTPUT_HANDLE)};
+    Node start;
+    const bool inClasses = parseKey(o.key, start) && start.root->handle == HKEY_CLASSES_ROOT;
     for (const wstring& skip : o.skip) {
         Node node;
         RegKey key;
         if (!parseKey(skip, node) ||
             key.open(node.root->handle, node.path) == ERROR_FILE_NOT_FOUND)
             throw Error{L"no such key: " + skip};
+        // HKCR mixes HKLM and HKCU, so their names don't say what to skip
+        if (inClasses && node.root->handle != HKEY_CLASSES_ROOT)
+            throw Error{L"in HKCR, -x needs an HKCR key"};
         search.excluded.add(node);
     }
     const std::vector<Node> starts = findStarts(o, search.matcher);
 
     // Created first: a bad path fails now, not after the search.
     OutputFile reg(false), list(true);
-    if (ask) {
+    if (asking) {
         try {
             reg.create(joinPath(programFolder(), defaultName(o.text)));
         } catch (const Error& e) {
@@ -911,7 +937,12 @@ ExitCode run(const Options& o, bool ask) {
     std::vector<wstring> unreadable;
     for (Task& task : tasks) {
         const Result r = std::move(task.result); // frees it after this round
-        reg.write(r.reg);
+        try {
+            reg.write(r.reg);
+        } catch (const Error& e) {
+            if (!asking) throw;
+            print(L"Can't save: " + e.text + L"\n"); // still show the matches
+        }
         list.write(r.list);
         print(r.list, STD_OUTPUT_HANDLE);
         savable = savable || !r.reg.empty();
@@ -934,11 +965,8 @@ ExitCode run(const Options& o, bool ask) {
 
     if (list.isOpen()) list.keep();
     bool save = wantReg;
-    if (ask) {
-        save = reg.isOpen() && savable;
-        if (save) print(L"Save? (y/N) ");
-        save = save && upper(readLine().substr(0, 1)) == L"Y";
-    }
+    if (asking)
+        save = reg.isOpen() && savable && upper(ask(L"Save? (y/N) ").substr(0, 1)) == L"Y";
     if (save && savable) reg.keep();
     if (save && unsavable)
         throw Error{count(unsavable, L"value") + L" not saved: control character in the name"};
@@ -949,7 +977,7 @@ ExitCode run(const Options& o, bool ask) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    const bool ask = argc < 2;
+    const bool asking = argc < 2;
     ExitCode code = kFailed;
     try {
         Options o = parseArguments(std::vector<wstring>(argv + 1, argv + argc));
@@ -957,20 +985,18 @@ int wmain(int argc, wchar_t** argv) {
             print(o.help ? kHelp : kVersion, STD_OUTPUT_HANDLE);
             return 0;
         }
-        if (ask) {
+        if (asking) {
             print(wstring(kHelp) + L"\nSearch for: ");
             o.text = readLine();
         }
-        code = run(o, ask);
+        code = run(o, asking);
     } catch (const Error& e) {
         print(L"Error: " + e.text + L"\n");
     } catch (const std::bad_alloc&) {
         print(L"Error: out of memory, try a longer text or one key\n");
     }
     DWORD ids[2];
-    if (ask && GetConsoleProcessList(ids, 2) == 1) { // our own window, it would close now
-        print(L"\nPress Enter to close.");
-        readLine();
-    }
+    if (asking && GetConsoleProcessList(ids, 2) == 1) // our own window, it would close now
+        ask(L"\nPress Enter to close.");
     return code;
 }

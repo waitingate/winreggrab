@@ -130,6 +130,7 @@ try {
     Test-Names '-x skips a key' (Names q7 -x "$key\compare\q7key") 'q7 Q7_ip q7a my_q7 literal space list bytes'
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     Test-Names '-x knows the other name of a key' (Names q7 -k -x "HKU\$sid\Software\winreggrab_test\compare\q7key") ''
+    Test-Names '-x with a doubled backslash' (Names q7 -k -x 'HKCU\Software\\winreggrab_test\compare\q7key') ''
     Test-Names 'end of a path, exactly' (Names 'compare\q7key' -e) 'inkey'
     Test-Names 'end of a path, not exactly' (Names 'compare\q7' -e) ''
 
@@ -147,6 +148,16 @@ try {
     }
     $said = (& $exe x567 23 2>&1) -join "`n"
     Test-That 'a second word that is no key: exit 2 and the quoted form' ($LASTEXITCODE -eq 2 -and $said.Contains('"x567 23"'))
+    $said = (& $exe x567 HKCU\Software\my key 2>&1) -join "`n"
+    Test-That 'a key with a space: the hint quotes the key' ($LASTEXITCODE -eq 2 -and $said.Contains('"x567" "HKCU\Software\my key"'))
+    & $exe '*' HKCC -x 'HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current' *> $null
+    Test-That '-x knows the other name of HKCC' ($LASTEXITCODE -eq 1)
+    & $exe '*' HKLM\SOFTWARE\Classes\WOW6432Node\CLSID -k -x HKLM\SOFTWARE\WOW6432Node\Classes\CLSID *> $null
+    Test-That '-x knows the other name of the 32-bit classes' ($LASTEXITCODE -eq 1)
+    & $exe x567 HKCR\.txt -x HKLM\SOFTWARE\Classes\.txt *> $null
+    Test-That '-x with another root in HKCR: exit 2' ($LASTEXITCODE -eq 2)
+    & $exe '*' HKCR\.txt -x HKCR\.txt *> $null
+    Test-That '-x with an HKCR key in HKCR' ($LASTEXITCODE -eq 1)
     & $exe x567 $key -x *> $null
     Test-That '-x without a key: exit 2' ($LASTEXITCODE -eq 2)
     & $exe x567 $key -x 'HKCU\no_such_key_9f3a' *> $null
