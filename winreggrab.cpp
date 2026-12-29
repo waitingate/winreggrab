@@ -28,7 +28,7 @@ using std::to_wstring;
 using std::wstring;
 using Number = unsigned long long;
 
-const wchar_t kVersion[] = L"winreggrab 2.2.0\n";
+const wchar_t kVersion[] = L"winreggrab 2.2.1\n";
 
 const wchar_t kHelp[] =
     L"winreggrab TEXT [KEY] [options]\n"
@@ -53,7 +53,7 @@ const wchar_t kHelp[] =
     L"\n"
     L"What to do with it:\n"
     L"  -s       save to a .reg file in this folder\n"
-    L"  -o FILE  save to FILE, as a plain list if it ends in .txt\n"
+    L"  -o FILE  save to FILE: name.reg, or name.txt for a plain list\n"
     L"  -u       show which keys couldn't be read\n";
 
 enum ExitCode { kFound = 0, kNothing = 1, kFailed = 2 };
@@ -454,7 +454,8 @@ public:
         : o_(o), all_(!o.keyNames && !o.valueNames && !o.data), needle_(fold(o.text)),
           pattern_(!o.exact && o.text.find_first_of(L"*?") != wstring::npos),
           contains_(!o.exact && !pattern_), isPath_(o.text.find(L'\\') != wstring::npos),
-          isNumber_(!pattern_ && parseNumber(o.text, number_)) {}
+          isNumber_(!pattern_ && parseNumber(o.text, number_)),
+          isAscii_(std::all_of(o.text.begin(), o.text.end(), [](wchar_t c) { return c < 128; })) {}
 
     bool key(const Node& node) const {
         if (!all_ && !o_.keyNames) return false;
@@ -505,20 +506,26 @@ private:
         }
     }
 
-    // Text in binary data: UTF-16 at an even or odd offset, or one byte per letter.
+    // Text in binary data: UTF-16 at an even or odd offset, one byte per letter, or UTF-8.
     bool bytes(const BYTE* data, size_t size) const {
         for (size_t start = 0; start < 2 && start < size; ++start) {
             const Value part = {L"", REG_BINARY, data + start, size - start};
             if (anyPart(part.text())) return true;
         }
-        return anyPart(wstring(data, data + size));
+        if (anyPart(wstring(data, data + size))) return true;
+        if (isAscii_) return false; // the same letters in UTF-8, already compared
+        const int bytes = static_cast<int>(size);
+        const char* text = reinterpret_cast<const char*>(data);
+        wstring s(size, L'\0'); // never longer than the bytes
+        s.resize(static_cast<size_t>(MultiByteToWideChar(CP_UTF8, 0, text, bytes, &s[0], bytes)));
+        return anyPart(s);
     }
 
     const Options& o_;
     Number number_ = 0;
     bool all_;
     wstring needle_;
-    bool pattern_, contains_, isPath_, isNumber_;
+    bool pattern_, contains_, isPath_, isNumber_, isAscii_;
 };
 
 // ---- .reg format ----
@@ -1028,9 +1035,12 @@ void printTotal(Result& total, bool listUnreadable) {
 // current folder can be System32.
 ExitCode run(const Options& o, bool asking) {
     if (o.text.empty()) throw Error{L"What should it search for? Give it a text."};
+    const wstring ending = o.file.size() > 4 ? upper(o.file.substr(o.file.size() - 4)) : L"";
+    const bool isList = ending == L".TXT";
+    if (!o.file.empty() && !isList && ending != L".REG")
+        throw Error{L"The file after -o has to end in .reg, or in .txt for a plain list."};
     if (o.protectedKeys) enableBackupRight();
 
-    const bool isList = o.file.size() > 4 && upper(o.file.substr(o.file.size() - 4)) == L".TXT";
     const bool wantReg = asking || o.save || (!o.file.empty() && !isList);
     Search search = {Matcher(o), Excluded(), !o.key.empty(), wantReg,
                      !isList && isConsole(STD_OUTPUT_HANDLE)};

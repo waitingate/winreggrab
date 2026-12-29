@@ -196,6 +196,17 @@ try {
     Test-That '-o list.txt: UTF-8, long data in full' ($LASTEXITCODE -eq 0 -and $bytes[0] -eq 0xEF -and $list.Contains($cjk + ('L' * 300)))
     Test-That '-o list.txt is a list, not a .reg file' (-not $list.Contains('Windows Registry Editor'))
 
+    $csv = Join-Path $dir 'list.csv'
+    $said = (& $exe zq5 "$key\compare" -o $csv 2>&1) -join "`n"
+    Test-That '-o with another ending: exit 2 before searching' ($LASTEXITCODE -eq 2 -and -not (Test-Path $csv) -and -not $said.Contains('Searching'))
+
+    # letters outside ASCII in binary data, with a byte before them
+    foreach ($e in 'UTF8', 'Unicode') {
+        New-ItemProperty "$ps\compare" "in_$e" -PropertyType Binary -Value ([byte[]](,1 + [Text.Encoding]::$e.GetBytes($cjk + 'zq7'))) | Out-Null
+    }
+    Test-Names 'other letters in binary data' (Names ($cjk + 'ZQ7') -d) 'in_UTF8 in_Unicode'
+    Test-Names '-t skips them' (Names ($cjk + 'zq7') -d -t) ''
+
     # names that a .reg file can't hold
     $m = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\winreggrab_test\compare', $true)
     $m.SetValue("line`nzq6", 'x')

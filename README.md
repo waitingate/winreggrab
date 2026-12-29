@@ -89,6 +89,8 @@ redirect with >, so use -o there.
 
 ## History
 
+2026-12-29  2.2.1: finds non-English text stored as UTF-8 in binary data.
+            -o takes only .reg and .txt files.
 2026-12-29  2.2.0: shows and saves matches during the search where it can,
             still in registry order. Stops at once if saving fails.
 2026-12-27  2.1.3: files saved with -a are closed to other users.
