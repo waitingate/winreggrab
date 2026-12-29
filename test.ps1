@@ -273,8 +273,10 @@ try {
 
     # a double-click opens regedit, which reads files with code of its own
     Remove-Item $ps -Recurse
+    $layer = $env:__COMPAT_LAYER
     $env:__COMPAT_LAYER = 'RunAsInvoker' # no administrator prompt
-    Start-Process regedit "/s `"$all`"" -Wait
+    try { Start-Process regedit "/s `"$all`"" -Wait }
+    finally { $env:__COMPAT_LAYER = $layer } # it would stay set in the window that runs this
     $after = if (Test-Path $ps) { (Get-Dump $ps) -join "`n" }
     Test-That 'the same with regedit' ($before -ceq $after)
 } finally {

@@ -139,8 +139,8 @@ bool writeText(HANDLE out, const wstring& s, bool console) {
 }
 
 // The list goes to stdout, the rest to stderr.
-void print(const wstring& s, DWORD stream = STD_ERROR_HANDLE) {
-    writeText(GetStdHandle(stream), s, isConsole(stream));
+bool print(const wstring& s, DWORD stream = STD_ERROR_HANDLE) {
+    return writeText(GetStdHandle(stream), s, isConsole(stream));
 }
 
 wstring readLine() {
@@ -1050,7 +1050,10 @@ ExitCode run(const Options& o, bool asking) {
             print(e.text + L"\nNothing is saved, but here are the matches.\n");
         }
         list.write(r.list);
-        print(r.list, STD_OUTPUT_HANDLE);
+        // a pipe can close early, that is no error: more, for example
+        if (!print(r.list, STD_OUTPUT_HANDLE) &&
+            GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_DISK)
+            throw Error{L"Can't write the list. Is the disk full?"};
         savable = savable || !r.reg.empty();
         values += r.values;
         keys += r.keys;
