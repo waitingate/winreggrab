@@ -89,6 +89,8 @@ redirect with >, so use -o there.
 
 ## History
 
+2026-12-29  2.2.0: shows and saves matches during the search where it can,
+            still in registry order. Stops at once if saving fails.
 2026-12-27  2.1.3: files saved with -a are closed to other users.
 2026-12-27  2.1.2: clearer help and messages. More fixes for -x, one for -c,
             and a crash on keys with a hidden zero in the name.

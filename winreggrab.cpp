@@ -28,7 +28,7 @@ using std::to_wstring;
 using std::wstring;
 using Number = unsigned long long;
 
-const wchar_t kVersion[] = L"winreggrab 2.1.3\n";
+const wchar_t kVersion[] = L"winreggrab 2.2.0\n";
 
 const wchar_t kHelp[] =
     L"winreggrab TEXT [KEY] [options]\n"
@@ -602,7 +602,9 @@ wstring listLine(const Value& v, const Search& search) {
 // One per thread. The buffers are members: thread_local crashes in a static MinGW build.
 class Scanner {
 public:
-    explicit Scanner(const Search& search) : search_(search) {}
+    // Leaves its result unfinished once stop is set.
+    explicit Scanner(const Search& search, const std::atomic<bool>* stop = nullptr)
+        : search_(search), stop_(stop) {}
 
     void scan(const Node& node, bool deep, Result& out) {
         RegKey key;
@@ -618,6 +620,7 @@ public:
     void forEachChild(const Node& node, HKEY key, Result& out, Visit visit) {
         const bool isSystem = upper(node.fullPath()) == L"HKEY_LOCAL_MACHINE\\SYSTEM";
         for (const wstring& name : childNames(node, key, out)) {
+            if (stop_ && *stop_) return;
             const wstring upperName = isSystem ? upper(name) : L"";
             if (isSystem && upperName == controlSet_) continue;
             const bool isCurrent = upperName == L"CURRENTCONTROLSET" && !controlSet_.empty();
@@ -708,6 +711,7 @@ private:
     }
 
     const Search& search_;
+    const std::atomic<bool>* const stop_;
     const wstring controlSet_ = currentControlSet();
     std::vector<wchar_t> name_ = std::vector<wchar_t>(16384);
     std::vector<BYTE> data_ = std::vector<BYTE>(65536);
@@ -731,33 +735,63 @@ void plan(Scanner& scanner, const Node& node, HKEY key, int levels, std::vector<
     tasks[mine].result.unreadable = std::move(problems.unreadable);
 }
 
-void runTasks(std::vector<Task>& tasks, const Search& search) {
+// Waits for its threads, also when an error ends the search early.
+struct Workers {
+    std::vector<std::thread> threads;
+    std::atomic<bool> stop{false};
+
+    ~Workers() {
+        stop = true;
+        for (std::thread& t : threads) t.join();
+    }
+};
+
+// Calls show(result) on this thread, in the order of the tasks, as soon as each is ready.
+template <class Show>
+void runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
     const unsigned threadCount = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
     std::atomic<size_t> next{0}, done{0};
-    std::atomic<unsigned> running{threadCount};
-    std::atomic<bool> outOfMemory{false};
-    std::vector<std::thread> threads;
+    std::vector<std::atomic<bool>> ready(tasks.size());
+    Workers workers; // last, so its threads end before what they use
     for (unsigned t = 0; t < threadCount; ++t)
-        threads.emplace_back([&] {
+        workers.threads.emplace_back([&] {
             try {
-                Scanner scanner(search);
-                for (size_t i; !outOfMemory && (i = next++) < tasks.size(); ++done)
+                Scanner scanner(search, &workers.stop);
+                for (size_t i; !workers.stop && (i = next++) < tasks.size(); ++done) {
                     scanner.scan(tasks[i].node, tasks[i].deep, tasks[i].result);
+                    if (!workers.stop) ready[i] = true;
+                }
             } catch (const std::bad_alloc&) {
-                outOfMemory = true;
+                workers.stop = true;
             }
-            --running;
         });
 
-    const bool console = isConsole(STD_ERROR_HANDLE);
-    for (int ms = 0; running; ms += 10) {
-        if (console && ms >= 1000 && ms % 200 == 0)
+    bool showPercent = isConsole(STD_ERROR_HANDLE);
+    const bool piped = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE;
+    bool percent = false; // is it on the screen?
+    const auto clearPercent = [&] {
+        if (percent) print(L"\r    \r");
+        percent = false;
+    };
+    size_t shown = 0;
+    for (int ms = 0;; ms += 10) {
+        for (; shown < tasks.size() && ready[shown]; ++shown) {
+            if (!tasks[shown].result.list.empty()) {
+                clearPercent();
+                // the next program, such as more, writes on the same screen when it likes
+                if (piped) showPercent = false;
+            }
+            show(std::move(tasks[shown].result));
+        }
+        if (shown == tasks.size() || workers.stop) break; // stop: out of memory
+        if (showPercent && ms >= 1000 && ms % 200 == 0) {
             print(L"\r" + to_wstring(done * 100 / tasks.size()) + L"%");
+            percent = true;
+        }
         Sleep(10);
     }
-    if (console) print(L"\r    \r");
-    for (std::thread& t : threads) t.join();
-    if (outOfMemory) throw std::bad_alloc();
+    clearPercent();
+    if (shown < tasks.size()) throw std::bad_alloc();
 }
 
 // ---- files ----
@@ -1004,13 +1038,11 @@ ExitCode run(const Options& o, bool asking) {
         if (!search.excluded.contains(node) && !key.open(node.root->handle, node.path))
             plan(planner, node, key.get(), o.key.empty() ? 3 : 2, tasks);
     }
-    if (!tasks.empty()) runTasks(tasks, search);
 
     size_t values = 0, keys = 0, unsavable = 0;
     bool savable = false;
     std::vector<wstring> unreadable;
-    for (Task& task : tasks) {
-        const Result r = std::move(task.result); // frees it after this round
+    const auto show = [&](const Result r) { // a copy of its own, freed after each call
         try {
             reg.write(r.reg);
         } catch (const Error& e) {
@@ -1024,7 +1056,8 @@ ExitCode run(const Options& o, bool asking) {
         keys += r.keys;
         unsavable += r.unsavable;
         unreadable.insert(unreadable.end(), r.unreadable.begin(), r.unreadable.end());
-    }
+    };
+    if (!tasks.empty()) runTasks(tasks, search, show);
 
     print(keys ? L"\n" + count(values, L"value") + L" in " + count(keys, L"key") + L"\n"
                : L"Nothing found.\n");

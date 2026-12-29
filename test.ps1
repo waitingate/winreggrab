@@ -236,6 +236,26 @@ try {
     $p.WaitForExit()
     Test-That 'closed during a search: no half file' ($running -and -not (Test-Path $cut))
 
+    # a program that shows everything at the end has no output for most of its run
+    $shown = Join-Path $dir 'shown.txt'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $p = Start-Process $exe 'Version -v -t' -PassThru -WindowStyle Hidden -RedirectStandardOutput $shown -RedirectStandardError (Join-Path $dir 'shown_err.txt')
+    $first = $null
+    # still running at twice the time of the first match: it came in the first half
+    while (-not $p.HasExited -and ($null -eq $first -or $clock.ElapsedMilliseconds -le 2 * $first)) {
+        if ($null -eq $first -and (Test-Path $shown)) {
+            $f = [IO.File]::Open($shown, 'Open', 'Read', 'ReadWrite')
+            if ($f.Length) { $first = $clock.ElapsedMilliseconds }
+            $f.Close()
+        }
+        Start-Sleep -Milliseconds 10
+    }
+    $running = -not $p.HasExited
+    if ($running) { $p.Kill() }
+    $p.WaitForExit()
+    Test-That 'shows matches during the search' ($null -ne $first -and $running)
+    "      first match after $first ms"
+
     Remove-Item "$ps\other" -Recurse
     $before = (Get-Dump $ps) -join "`n"
     Remove-Item $ps -Recurse
