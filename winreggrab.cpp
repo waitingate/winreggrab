@@ -857,12 +857,12 @@ public:
         }
         if (ok) return;
         drop();
-        throw Error{L"Can't write to " + path_ + L". Is the disk full?"};
+        throw writeError();
     }
 
     void keep() {
         if (!FlushFileBuffers(handle_) || (deletes_ && !deleteOnClose(false)))
-            throw Error{L"Can't write to " + path_ + L". Is the disk full?"};
+            throw writeError();
         CloseHandle(handle_);
         handle_ = INVALID_HANDLE_VALUE;
         print(L"Saved: " + path_ + L"\n");
@@ -880,6 +880,8 @@ private:
             throw Error{L"Can't protect the file from other users, so nothing is saved."};
         return descriptor;
     }
+
+    Error writeError() const { return {L"Can't write to " + path_ + L". Is the disk full?"}; }
 
     void drop() {
         if (!isOpen()) return;
@@ -902,6 +904,17 @@ private:
 
 // ---- command line ----
 
+// Takes the word after the text.
+void setKey(Options& o, const wstring& word) {
+    Node ignored;
+    if (!parseKey(word, ignored))
+        throw Error{L"\"" + word + L"\" is not a registry key. If it belongs to the " +
+                    (o.key.empty() ? L"text" : L"key") + L", use quotes: winreggrab \"" + o.text +
+                    (o.key.empty() ? L" " : L"\" \"" + o.key + L" ") + word + L"\""};
+    if (!o.key.empty()) throw Error{L"It can only search one key at a time."};
+    o.key = word;
+}
+
 Options parseArguments(const std::vector<wstring>& args) {
     Options o;
     bool haveText = false, onlyWords = false;
@@ -914,17 +927,10 @@ Options parseArguments(const std::vector<wstring>& args) {
         } else if (!onlyWords && a == L"--version") {
             o.version = true;
         } else if (onlyWords || a.size() < 2 || a[0] != L'-') {
-            Node ignored;
-            if (!haveText)
-                o.text = a;
-            else if (!parseKey(a, ignored))
-                throw Error{L"\"" + a + L"\" is not a registry key. If it belongs to the " +
-                            (o.key.empty() ? L"text" : L"key") + L", use quotes: winreggrab \"" + o.text +
-                            (o.key.empty() ? L" " : L"\" \"" + o.key + L" ") + a + L"\""};
-            else if (!o.key.empty())
-                throw Error{L"It can only search one key at a time."};
+            if (haveText)
+                setKey(o, a);
             else
-                o.key = a;
+                o.text = a;
             haveText = true;
         } else {
             for (size_t n = 1; n < a.size(); ++n) switch (a[n]) {
@@ -958,14 +964,10 @@ Options parseArguments(const std::vector<wstring>& args) {
 }
 
 std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
-    std::vector<Node> starts(1);
-    Node& node = starts[0];
-    if (o.key.empty()) { // HKLM and HKU hold everything, the others are views
-        starts.resize(2);
-        starts[0].root = &kRoots[0];
-        starts[1].root = &kRoots[1];
-        return starts;
-    }
+    // HKLM and HKU hold everything, the others are views
+    if (o.key.empty()) return {Node{&kRoots[0], L""}, Node{&kRoots[1], L""}};
+
+    Node node;
     RegKey key;
     parseKey(o.key, node);
     if (const LSTATUS e = key.open(node.root->handle, node.path))
@@ -990,7 +992,34 @@ std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
         if (!key.open(HKEY_LOCAL_MACHINE, other, REG_OPTION_OPEN_LINK) && !key.isLink())
             print(L"32-bit programs have their own copy, not searched now: HKLM\\" + other + L"\n");
     }
-    return starts;
+    return {node};
+}
+
+// Adds the keys after -x.
+void addSkipped(const Options& o, const Node& start, Excluded& excluded) {
+    for (const wstring& skip : o.skip) {
+        Node node;
+        RegKey key;
+        if (!parseKey(skip, node) ||
+            key.open(node.root->handle, node.path) == ERROR_FILE_NOT_FOUND)
+            throw Error{L"Can't skip " + skip + L", there is no such key."};
+        // HKCR mixes HKLM and HKCU, so their names don't say what to skip
+        if (start.root->handle == HKEY_CLASSES_ROOT && node.root->handle != HKEY_CLASSES_ROOT)
+            throw Error{L"When you search in HKCR, the key after -x has to be in HKCR too."};
+        excluded.add(node);
+    }
+}
+
+void printTotal(Result& total, bool listUnreadable) {
+    print(total.keys ? L"\n" + count(total.values, L"value") + L" in " +
+                           count(total.keys, L"key") + L"\n"
+                     : L"Nothing found.\n");
+    if (total.unreadable.empty()) return;
+    print(count(total.unreadable.size(), L"key") + L" not readable" +
+          (listUnreadable ? L":\n" : L" (-u to list)\n"));
+    if (!listUnreadable) return;
+    std::sort(total.unreadable.begin(), total.unreadable.end());
+    for (const wstring& path : total.unreadable) print(L"    " + printable(path) + L"\n");
 }
 
 // asking: started by double-click. Asks before saving, and saves next to the program because the
@@ -1004,18 +1033,7 @@ ExitCode run(const Options& o, bool asking) {
     Search search = {Matcher(o), Excluded(), !o.key.empty(), wantReg,
                      !isList && isConsole(STD_OUTPUT_HANDLE)};
     const std::vector<Node> starts = findStarts(o, search.matcher);
-    const bool inClasses = starts[0].root->handle == HKEY_CLASSES_ROOT;
-    for (const wstring& skip : o.skip) {
-        Node node;
-        RegKey key;
-        if (!parseKey(skip, node) ||
-            key.open(node.root->handle, node.path) == ERROR_FILE_NOT_FOUND)
-            throw Error{L"Can't skip " + skip + L", there is no such key."};
-        // HKCR mixes HKLM and HKCU, so their names don't say what to skip
-        if (inClasses && node.root->handle != HKEY_CLASSES_ROOT)
-            throw Error{L"When you search in HKCR, the key after -x has to be in HKCR too."};
-        search.excluded.add(node);
-    }
+    addSkipped(o, starts[0], search.excluded);
 
     // Created first: a bad path fails now, not after the search.
     OutputFile reg(false), list(true);
@@ -1039,9 +1057,8 @@ ExitCode run(const Options& o, bool asking) {
             plan(planner, node, key.get(), o.key.empty() ? 3 : 2, tasks);
     }
 
-    size_t values = 0, keys = 0, unsavable = 0;
+    Result total; // without the texts
     bool savable = false;
-    std::vector<wstring> unreadable;
     const auto show = [&](const Result r) { // a copy of its own, freed after each call
         try {
             reg.write(r.reg);
@@ -1055,31 +1072,23 @@ ExitCode run(const Options& o, bool asking) {
             GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_DISK)
             throw Error{L"Can't write the list. Is the disk full?"};
         savable = savable || !r.reg.empty();
-        values += r.values;
-        keys += r.keys;
-        unsavable += r.unsavable;
-        unreadable.insert(unreadable.end(), r.unreadable.begin(), r.unreadable.end());
+        total.values += r.values;
+        total.keys += r.keys;
+        total.unsavable += r.unsavable;
+        total.unreadable.insert(total.unreadable.end(), r.unreadable.begin(), r.unreadable.end());
     };
     if (!tasks.empty()) runTasks(tasks, search, show);
 
-    print(keys ? L"\n" + count(values, L"value") + L" in " + count(keys, L"key") + L"\n"
-               : L"Nothing found.\n");
-    if (!unreadable.empty()) {
-        print(count(unreadable.size(), L"key") + L" not readable" +
-              (o.unreadable ? L":\n" : L" (-u to list)\n"));
-        std::sort(unreadable.begin(), unreadable.end());
-        if (o.unreadable)
-            for (const wstring& path : unreadable) print(L"    " + printable(path) + L"\n");
-    }
-    if (!keys) return kNothing;
+    printTotal(total, o.unreadable);
+    if (!total.keys) return kNothing;
 
     if (list.isOpen()) list.keep();
     bool save = wantReg;
     if (asking)
         save = reg.isOpen() && savable && upper(ask(L"Save? (y/N) ").substr(0, 1)) == L"Y";
     if (save && savable) reg.keep();
-    if (save && unsavable)
-        throw Error{count(unsavable, L"value") + L" not saved, a .reg file can't hold the name."};
+    if (save && total.unsavable)
+        throw Error{count(total.unsavable, L"value") + L" not saved, a .reg file can't hold the name."};
     if (!wantReg && !isList) print(L"To save this, run it again with -s.\n");
     return kFound;
 }
