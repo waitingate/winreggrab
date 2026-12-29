@@ -747,8 +747,9 @@ struct Workers {
 };
 
 // Calls show(result) on this thread, in the order of the tasks, as soon as each is ready.
+// Ends early and returns false if show does.
 template <class Show>
-void runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
+bool runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
     const unsigned threadCount = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
     std::atomic<size_t> next{0}, done{0};
     std::vector<std::atomic<bool>> ready(tasks.size());
@@ -781,7 +782,7 @@ void runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
                 // the next program, such as more, writes on the same screen when it likes
                 if (piped) showPercent = false;
             }
-            show(std::move(tasks[shown].result));
+            if (!show(std::move(tasks[shown].result))) return false;
         }
         if (shown == tasks.size() || workers.stop) break; // stop: out of memory
         if (showPercent && ms >= 1000 && ms % 200 == 0) {
@@ -792,6 +793,7 @@ void runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
     }
     clearPercent();
     if (shown < tasks.size()) throw std::bad_alloc();
+    return true;
 }
 
 // ---- files ----
@@ -1067,17 +1069,19 @@ ExitCode run(const Options& o, bool asking) {
             print(e.text + L"\nNothing is saved, but here are the matches.\n");
         }
         list.write(r.list);
-        // a pipe can close early, that is no error: more, for example
-        if (!print(r.list, STD_OUTPUT_HANDLE) &&
-            GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_DISK)
+        const bool shown = print(r.list, STD_OUTPUT_HANDLE);
+        const DWORD output = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE));
+        if (!shown && output == FILE_TYPE_DISK)
             throw Error{L"Can't write the list. Is the disk full?"};
         savable = savable || !r.reg.empty();
         total.values += r.values;
         total.keys += r.keys;
         total.unsavable += r.unsavable;
         total.unreadable.insert(total.unreadable.end(), r.unreadable.begin(), r.unreadable.end());
+        // a pipe can close early, that is no error: more, for example. Go on only for a file or -u
+        return shown || output != FILE_TYPE_PIPE || wantReg || isList || o.unreadable;
     };
-    if (!tasks.empty()) runTasks(tasks, search, show);
+    if (!tasks.empty() && !runTasks(tasks, search, show)) return kFound;
 
     printTotal(total, o.unreadable);
     if (!total.keys) return kNothing;

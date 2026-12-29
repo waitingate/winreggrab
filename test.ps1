@@ -262,6 +262,20 @@ try {
     Test-That 'shows matches during the search' ($null -ne $first -and $running)
     "      first match after $first ms"
 
+    # the reader has seen enough, like q in more: the rest of the search would only keep it waiting
+    $info = [Diagnostics.ProcessStartInfo]::new($exe, 'Version -v -t')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($info)
+    [void]$p.StandardOutput.ReadLine()
+    $p.StandardOutput.Close()
+    $said = $p.StandardError.ReadToEndAsync()
+    $ended = $p.WaitForExit(120000)
+    if (-not $ended) { $p.Kill(); $p.WaitForExit() }
+    Test-That 'stops when the reader closes the pipe' ($ended -and $p.ExitCode -eq 0 -and -not $said.Result.Contains(' not readable'))
+
     Remove-Item "$ps\other" -Recurse
     $before = (Get-Dump $ps) -join "`n"
     Remove-Item $ps -Recurse
