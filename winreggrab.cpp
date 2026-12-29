@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstring>
 #include <cwchar>
+#include <exception>
 #include <new>
 #include <string>
 #include <thread>
@@ -258,20 +259,66 @@ bool parseKey(wstring key, Node& node) {
     return false;
 }
 
+// Subkeys and values are read by number. When another program adds or deletes one meanwhile, the
+// numbers shift and one can be missed. So read a changed key again and add what is new.
+class Rereader {
+public:
+    explicit Rereader(HKEY key) : key_(key) {}
+
+    // Has the key changed since this round began? Gives up on a key that never stops changing.
+    bool again() {
+        if (names_.empty()) return false; // nothing that could shift
+        const Number began = began_;
+        began_ = now();
+        known_ = names_.size();
+        FILETIME written = {};
+        RegQueryInfoKeyW(key_, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                         nullptr, nullptr, &written);
+        return number(written) >= began && ++rounds_ < 5;
+    }
+
+    bool isNew(const wstring& name) {
+        const auto end = names_.begin() + static_cast<std::ptrdiff_t>(known_);
+        if (std::find(names_.begin(), end, name) != end) return false;
+        if (!names_.empty() && names_.back() == name) return false; // the numbers shifted up
+        names_.push_back(name);
+        return true;
+    }
+
+    std::vector<wstring>& names() { return names_; }
+
+private:
+    static Number number(const FILETIME& t) {
+        return static_cast<Number>(t.dwHighDateTime) << 32 | t.dwLowDateTime;
+    }
+    static Number now() {
+        FILETIME t;
+        GetSystemTimeAsFileTime(&t);
+        return number(t);
+    }
+
+    const HKEY key_;
+    Number began_ = now();
+    std::vector<wstring> names_;
+    size_t known_ = 0; // names from earlier rounds
+    int rounds_ = 0;
+};
+
 // Those it could read, if there is an error.
 std::vector<wstring> subkeyNames(HKEY key, LSTATUS* error = nullptr) {
-    std::vector<wstring> names;
-    for (DWORD i = 0;; ++i) {
+    Rereader reader(key);
+    LSTATUS e;
+    do {
         wchar_t name[256];
-        DWORD length = 256;
-        const LSTATUS e = RegEnumKeyExW(key, i, name, &length, nullptr, nullptr, nullptr, nullptr);
-        if (!e) {
-            names.emplace_back(name, length);
-            continue;
+        for (DWORD i = 0, length;; ++i) {
+            length = 256;
+            e = RegEnumKeyExW(key, i, name, &length, nullptr, nullptr, nullptr, nullptr);
+            if (e) break;
+            reader.isNew(wstring(name, length));
         }
-        if (error) *error = e == ERROR_NO_MORE_ITEMS ? ERROR_SUCCESS : e;
-        return names;
-    }
+    } while (e == ERROR_NO_MORE_ITEMS && reader.again());
+    if (error) *error = e == ERROR_NO_MORE_ITEMS ? ERROR_SUCCESS : e;
+    return std::move(reader.names());
 }
 
 // The path with its letters as the registry has them.
@@ -671,15 +718,19 @@ private:
         size_t found = 0, bad = 0;
         Value v;
         LSTATUS e;
-        for (DWORD i = 0; !(e = readValue(key, i, v)); ++i) {
-            if (!node.whole && !search_.matcher.value(v)) continue;
-            ++found;
-            list += listLine(v, search_);
-            if (badPath || hasControl(v.name))
-                ++bad;
-            else if (search_.wantReg)
-                reg += (v.name.empty() ? L"@" : quoted(v.name)) + L"=" + regData(v) + L"\r\n";
-        }
+        Rereader reader(key);
+        do {
+            for (DWORD i = 0; !(e = readValue(key, i, v)); ++i) {
+                if (!reader.isNew(v.name)) continue;
+                if (!node.whole && !search_.matcher.value(v)) continue;
+                ++found;
+                list += listLine(v, search_);
+                if (badPath || hasControl(v.name))
+                    ++bad;
+                else if (search_.wantReg)
+                    reg += (v.name.empty() ? L"@" : quoted(v.name)) + L"=" + regData(v) + L"\r\n";
+            }
+        } while (e == ERROR_NO_MORE_ITEMS && reader.again());
         const wstring path = node.fullPath();
         if (e != ERROR_NO_MORE_ITEMS) out.unreadable.push_back(path);
         if (!found && !node.whole) return;
@@ -1125,7 +1176,7 @@ int wmain(int argc, wchar_t** argv) {
         code = run(o, asking);
     } catch (const Error& e) {
         print(e.text + L"\n");
-    } catch (const std::bad_alloc&) {
+    } catch (const std::exception&) { // bad_alloc, or Windows has no more threads
         print(L"Too many matches, the memory is full. Try a longer text, or search one key.\n");
     }
     DWORD ids[2];

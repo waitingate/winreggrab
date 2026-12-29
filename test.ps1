@@ -221,6 +221,27 @@ try {
     Test-That 'only showing them is no error' ($LASTEXITCODE -eq 0)
     Remove-Item "$ps\compare" -Recurse
 
+    # another program changes the key meanwhile: what stays there must be found
+    $busy = New-Item "$ps\busy" -Force
+    $busy.Close()
+    $busy = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\winreggrab_test\busy', $true)
+    foreach ($i in 1..300) { $busy.SetValue("come$i", 1); $busy.SetValue("stay_zq8_$i", 1) }
+    $flag = [hashtable]::Synchronized(@{ stop = $false })
+    $changer = [PowerShell]::Create().AddScript({
+        param($k, $flag)
+        while (-not $flag.stop) { foreach ($i in 1..300) { $k.DeleteValue("come$i"); $k.SetValue("come$i", 1) } }
+    }).AddArgument($busy).AddArgument($flag)
+    $job = $changer.BeginInvoke()
+    $missed = 0
+    foreach ($i in 1..60) { if (@(& $exe stay_zq8 "$key\busy" -v 2>$null).Count -ne 301) { $missed++ } }
+    $flag.stop = $true
+    [void]$changer.EndInvoke($job)
+    $changer.Dispose()
+    $busy.Close()
+    Test-That 'finds everything in a key that is changing' ($missed -eq 0)
+    if ($missed) { "      $missed of 60 searches missed a value" }
+    Remove-Item "$ps\busy" -Recurse
+
     # a key that nobody may read; the owner can still change that back
     $open = { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\winreggrab_test\other', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions') }
     $everyone = [Security.Principal.SecurityIdentifier]'S-1-1-0'
