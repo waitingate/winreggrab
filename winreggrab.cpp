@@ -16,6 +16,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -260,32 +261,24 @@ bool parseKey(wstring key, Node& node) {
 }
 
 // Subkeys and values are read by number. When another program adds or deletes one meanwhile, the
-// numbers shift and one can be missed. So read a changed key again and add what is new.
+// numbers shift and one can be missed or come twice. So read a changed key again and take only what
+// is new.
 class Rereader {
 public:
     explicit Rereader(HKEY key) : key_(key) {}
 
     // Has the key changed since this round began? Gives up on a key that never stops changing.
     bool again() {
-        if (names_.empty()) return false; // nothing that could shift
+        if (seen_.empty()) return false; // nothing that could shift
         const Number began = began_;
         began_ = now();
-        known_ = names_.size();
         FILETIME written = {};
         RegQueryInfoKeyW(key_, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                          nullptr, nullptr, &written);
         return number(written) >= began && ++rounds_ < 5;
     }
 
-    bool isNew(const wstring& name) {
-        const auto end = names_.begin() + static_cast<std::ptrdiff_t>(known_);
-        if (std::find(names_.begin(), end, name) != end) return false;
-        if (!names_.empty() && names_.back() == name) return false; // the numbers shifted up
-        names_.push_back(name);
-        return true;
-    }
-
-    std::vector<wstring>& names() { return names_; }
+    bool isNew(const wstring& name) { return seen_.insert(name).second; }
 
 private:
     static Number number(const FILETIME& t) {
@@ -299,26 +292,27 @@ private:
 
     const HKEY key_;
     Number began_ = now();
-    std::vector<wstring> names_;
-    size_t known_ = 0; // names from earlier rounds
+    std::unordered_set<wstring> seen_;
     int rounds_ = 0;
 };
 
 // Those it could read, if there is an error.
 std::vector<wstring> subkeyNames(HKEY key, LSTATUS* error = nullptr) {
     Rereader reader(key);
+    std::vector<wstring> names;
     LSTATUS e;
     do {
-        wchar_t name[256];
+        wchar_t name[257]; // Windows says 255 letters at most, but its kernel takes 256
         for (DWORD i = 0, length;; ++i) {
-            length = 256;
+            length = 257;
             e = RegEnumKeyExW(key, i, name, &length, nullptr, nullptr, nullptr, nullptr);
             if (e) break;
-            reader.isNew(wstring(name, length));
+            wstring found(name, length);
+            if (reader.isNew(found)) names.push_back(std::move(found));
         }
     } while (e == ERROR_NO_MORE_ITEMS && reader.again());
     if (error) *error = e == ERROR_NO_MORE_ITEMS ? ERROR_SUCCESS : e;
-    return std::move(reader.names());
+    return names;
 }
 
 // The path with its letters as the registry has them.
@@ -1010,6 +1004,8 @@ Options parseArguments(const std::vector<wstring>& args) {
                         throw Error{wstring(L"-") + a[n] +
                                     (a[n] == L'x' ? L" needs a key after it." : L" needs a file name after it.")};
                     ++i;
+                    if (a[n] == L'o' && !o.file.empty())
+                        throw Error{L"It can only save to one -o file at a time."};
                     if (a[n] == L'x')
                         o.skip.push_back(args[i]);
                     else

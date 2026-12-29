@@ -207,6 +207,9 @@ try {
     Test-Names 'other letters in binary data' (Names ($cjk + 'ZQ7') -d) 'in_UTF8 in_Unicode'
     Test-Names '-t skips them' (Names ($cjk + 'zq7') -d -t) ''
 
+    $said = (& $exe zq5 "$key\compare" -o (Join-Path $dir 'one.reg') -o (Join-Path $dir 'two.txt') 2>&1) -join "`n"
+    Test-That '-o twice: exit 2 before searching' ($LASTEXITCODE -eq 2 -and -not $said.Contains('Searching'))
+
     # names that a .reg file can't hold
     $m = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\winreggrab_test\compare', $true)
     $m.SetValue("line`nzq6", 'x')
@@ -232,15 +235,46 @@ try {
         while (-not $flag.stop) { foreach ($i in 1..300) { $k.DeleteValue("come$i"); $k.SetValue("come$i", 1) } }
     }).AddArgument($busy).AddArgument($flag)
     $job = $changer.BeginInvoke()
-    $missed = 0
+    $missed = 0; $twice = 0
     foreach ($i in 1..60) { if (@(& $exe stay_zq8 "$key\busy" -v 2>$null).Count -ne 301) { $missed++ } }
+    foreach ($i in 1..20) {
+        $lines = @(& $exe come "$key\busy" -v 2>$null)
+        if (@($lines | Sort-Object -Unique).Count -ne $lines.Count) { $twice++ }
+    }
     $flag.stop = $true
     [void]$changer.EndInvoke($job)
     $changer.Dispose()
     $busy.Close()
     Test-That 'finds everything in a key that is changing' ($missed -eq 0)
     if ($missed) { "      $missed of 60 searches missed a value" }
+    Test-That 'lists nothing twice in a key that is changing' ($twice -eq 0)
+    if ($twice) { "      $twice of 20 searches listed a value twice" }
     Remove-Item "$ps\busy" -Recurse
+
+    # Windows lets no program make a key name of 256 letters, but its kernel does
+    Add-Type -Namespace Winreggrab -Name Native -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct Text { public ushort Length, Max; public IntPtr Buffer; }
+[StructLayout(LayoutKind.Sequential)] public struct Attributes { public int Length; public IntPtr Root, Name; public uint Flags; public IntPtr Security, Quality; }
+[DllImport("ntdll.dll")] static extern int NtCreateKey(out IntPtr key, uint access, ref Attributes a, int index, IntPtr cls, int options, IntPtr result);
+[DllImport("ntdll.dll")] static extern int NtClose(IntPtr key);
+public static int Create(IntPtr parent, string name) {
+    Text t = new Text(); t.Length = t.Max = (ushort)(name.Length * 2); t.Buffer = Marshal.StringToHGlobalUni(name);
+    IntPtr p = Marshal.AllocHGlobal(Marshal.SizeOf(t)); Marshal.StructureToPtr(t, p, false);
+    Attributes a = new Attributes(); a.Length = Marshal.SizeOf(a); a.Root = parent; a.Name = p; a.Flags = 0x40;
+    IntPtr key; int e = NtCreateKey(out key, 0xF003F, ref a, 0, IntPtr.Zero, 0, IntPtr.Zero);
+    if (e == 0) NtClose(key);
+    Marshal.FreeHGlobal(p); Marshal.FreeHGlobal(t.Buffer);
+    return e;
+}
+'@
+    New-Item "$ps\names\zz_after" -Force | Out-Null
+    Set-ItemProperty "$ps\names\zz_after" 'zq9' 'x'
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\winreggrab_test\names', $true)
+    $made = [Winreggrab.Native]::Create($k.Handle.DangerousGetHandle(), 'm' * 256)
+    $k.Close()
+    $list = (& $exe zq9 "$key\names" 2>$null) -join "`n"
+    Test-That 'a key name of 256 letters does not hide the next keys' ($made -eq 0 -and $list.Contains('zq9 = x'))
+    cmd /c "reg delete $key\names /f >nul 2>&1"
 
     # a key that nobody may read; the owner can still change that back
     $open = { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\winreggrab_test\other', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions') }
