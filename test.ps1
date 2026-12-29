@@ -42,10 +42,16 @@ try {
     $m.SetValue('binary_ascii', [Text.Encoding]::ASCII.GetBytes('ax567b'), 'Binary')
     $m.SetValue('x567_long', [byte[]](0..255), 'Binary')
     $m.SetValue('x567_no_bytes', [byte[]]@(), 'Binary')
+    # a line break here would let the data add lines of its own to the file
+    $breaks = -join [char[]](0x85, 0x2028, 0x2029)
+    $m.SetValue("x567_${breaks}[HKEY_CURRENT_USER]$breaks", "a${breaks}[HKEY_CURRENT_USER\Software\winreggrab_test\injected]${breaks}b")
+    $m.SetValue('x567_'.PadRight(16383, 'n'), 'the longest name')
     $m.Close()
     # a key with the text in its name is saved whole, empty subkeys included
     New-Item "$ps\key_x567\sub\empty" -Force | Out-Null
     Set-ItemProperty "$ps\key_x567\sub" plain 'no text here'
+    New-Item "$ps\key_x567\a${breaks}[b] c" -Force | Out-Null
+    Set-ItemProperty -LiteralPath "$ps\key_x567\a${breaks}[b] c" plain 'no text here'
     # these must not be saved
     New-Item "$ps\other" -Force | Out-Null
     Set-ItemProperty "$ps\other" x56 'x 567'
@@ -264,6 +270,13 @@ try {
     $after = (Get-Dump $ps) -join "`n"
     Test-That 'every value is back unchanged' ($before -ceq $after)
     if ($before -cne $after) { '--- before'; $before; '--- after'; $after }
+
+    # a double-click opens regedit, which reads files with code of its own
+    Remove-Item $ps -Recurse
+    $env:__COMPAT_LAYER = 'RunAsInvoker' # no administrator prompt
+    Start-Process regedit "/s `"$all`"" -Wait
+    $after = if (Test-Path $ps) { (Get-Dump $ps) -join "`n" }
+    Test-That 'the same with regedit' ($before -ceq $after)
 } finally {
     if (Test-Path $ps) { Remove-Item $ps -Recurse }
     Remove-Item $dir -Recurse
