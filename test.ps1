@@ -42,7 +42,7 @@ try {
     $m.SetValue('binary_ascii', [Text.Encoding]::ASCII.GetBytes('ax567b'), 'Binary')
     $m.SetValue('x567_long', [byte[]](0..255), 'Binary')
     $m.SetValue('x567_no_bytes', [byte[]]@(), 'Binary')
-    # a line break here would let the data add lines of its own to the file
+    # Unicode line breaks must not end a line in the .reg file
     $breaks = -join [char[]](0x85, 0x2028, 0x2029)
     $m.SetValue("x567_${breaks}[HKEY_CURRENT_USER]$breaks", "a${breaks}[HKEY_CURRENT_USER\Software\winreggrab_test\injected]${breaks}b")
     $m.SetValue('x567_'.PadRight(16383, 'n'), 'the longest name')
@@ -200,7 +200,7 @@ try {
     $said = (& $exe zq5 "$key\compare" -o $csv 2>&1) -join "`n"
     Test-That '-o with another ending: exit 2 before searching' ($LASTEXITCODE -eq 2 -and -not (Test-Path $csv) -and -not $said.Contains('Searching'))
 
-    # letters outside ASCII in binary data, with a byte before them
+    # non-ASCII text in binary data, at an odd offset
     foreach ($e in 'UTF8', 'Unicode') {
         New-ItemProperty "$ps\compare" "in_$e" -PropertyType Binary -Value ([byte[]](,1 + [Text.Encoding]::$e.GetBytes($cjk + 'zq7'))) | Out-Null
     }
@@ -224,7 +224,7 @@ try {
     Test-That 'only showing them is no error' ($LASTEXITCODE -eq 0)
     Remove-Item "$ps\compare" -Recurse
 
-    # another program changes the key meanwhile: what stays there must be found
+    # search a key while another thread changes it
     $busy = New-Item "$ps\busy" -Force
     $busy.Close()
     $busy = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\winreggrab_test\busy', $true)
@@ -251,7 +251,7 @@ try {
     if ($twice) { "      $twice of 20 searches listed a value twice" }
     Remove-Item "$ps\busy" -Recurse
 
-    # Windows lets no program make a key name of 256 letters, but its kernel does
+    # RegCreateKeyEx allows 255 letters, NtCreateKey 256
     Add-Type -Namespace Winreggrab -Name Native -MemberDefinition @'
 [StructLayout(LayoutKind.Sequential)] public struct Text { public ushort Length, Max; public IntPtr Buffer; }
 [StructLayout(LayoutKind.Sequential)] public struct Attributes { public int Length; public IntPtr Root, Name; public uint Flags; public IntPtr Security, Quality; }
@@ -308,12 +308,11 @@ public static int Create(IntPtr parent, string name) {
     $p.WaitForExit()
     Test-That 'closed during a search: no half file' ($running -and -not (Test-Path $cut))
 
-    # a program that shows everything at the end has no output for most of its run
+    # the first match must come in the first half of the search
     $shown = Join-Path $dir 'shown.txt'
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process $exe 'Version -v -t' -PassThru -WindowStyle Hidden -RedirectStandardOutput $shown -RedirectStandardError (Join-Path $dir 'shown_err.txt')
     $first = $null
-    # still running at twice the time of the first match: it came in the first half
     while (-not $p.HasExited -and ($null -eq $first -or $clock.ElapsedMilliseconds -le 2 * $first)) {
         if ($null -eq $first -and (Test-Path $shown)) {
             $f = [IO.File]::Open($shown, 'Open', 'Read', 'ReadWrite')
@@ -328,7 +327,7 @@ public static int Create(IntPtr parent, string name) {
     Test-That 'shows matches during the search' ($null -ne $first -and $running)
     "      first match after $first ms"
 
-    # the reader has seen enough, like q in more: the rest of the search would only keep it waiting
+    # close the pipe after one line, like q in more
     $info = [Diagnostics.ProcessStartInfo]::new($exe, 'Version -v -t')
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -351,12 +350,12 @@ public static int Create(IntPtr parent, string name) {
     Test-That 'every value is back unchanged' ($before -ceq $after)
     if ($before -cne $after) { '--- before'; $before; '--- after'; $after }
 
-    # a double-click opens regedit, which reads files with code of its own
+    # regedit has its own parser
     Remove-Item $ps -Recurse
     $layer = $env:__COMPAT_LAYER
     $env:__COMPAT_LAYER = 'RunAsInvoker' # no administrator prompt
     try { Start-Process regedit "/s `"$all`"" -Wait }
-    finally { $env:__COMPAT_LAYER = $layer } # it would stay set in the window that runs this
+    finally { $env:__COMPAT_LAYER = $layer }
     $after = if (Test-Path $ps) { (Get-Dump $ps) -join "`n" }
     Test-That 'the same with regedit' ($before -ceq $after)
 } finally {

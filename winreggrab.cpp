@@ -260,16 +260,15 @@ bool parseKey(wstring key, Node& node) {
     return false;
 }
 
-// Subkeys and values are read by number. When another program adds or deletes one meanwhile, the
-// numbers shift and one can be missed or come twice. So read a changed key again and take only what
-// is new.
+// Subkeys and values are read by index. If another program adds or deletes one, the indexes shift
+// and an entry can be skipped or read twice. So a changed key is read again, new names only.
 class Rereader {
 public:
     explicit Rereader(HKEY key) : key_(key) {}
 
-    // Has the key changed since this round began? Gives up on a key that never stops changing.
+    // True if the key changed during this round. At most 5 rounds.
     bool again() {
-        if (seen_.empty()) return false; // nothing that could shift
+        if (seen_.empty()) return false;
         const Number began = began_;
         began_ = now();
         FILETIME written = {};
@@ -302,7 +301,7 @@ std::vector<wstring> subkeyNames(HKEY key, LSTATUS* error = nullptr) {
     std::vector<wstring> names;
     LSTATUS e;
     do {
-        wchar_t name[257]; // Windows says 255 letters at most, but its kernel takes 256
+        wchar_t name[257]; // the documented limit is 255, NtCreateKey allows 256
         for (DWORD i = 0, length;; ++i) {
             length = 257;
             e = RegEnumKeyExW(key, i, name, &length, nullptr, nullptr, nullptr, nullptr);
@@ -547,17 +546,17 @@ private:
         }
     }
 
-    // Text in binary data: UTF-16 at an even or odd offset, one byte per letter, or UTF-8.
+    // Text in binary data: UTF-16 at an even or odd offset, Latin-1 or UTF-8.
     bool bytes(const BYTE* data, size_t size) const {
         for (size_t start = 0; start < 2 && start < size; ++start) {
             const Value part = {L"", REG_BINARY, data + start, size - start};
             if (anyPart(part.text())) return true;
         }
         if (anyPart(wstring(data, data + size))) return true;
-        if (isAscii_) return false; // the same letters in UTF-8, already compared
+        if (isAscii_) return false; // same bytes in UTF-8
         const int bytes = static_cast<int>(size);
         const char* text = reinterpret_cast<const char*>(data);
-        wstring s(size, L'\0'); // never longer than the bytes
+        wstring s(size, L'\0'); // always enough
         s.resize(static_cast<size_t>(MultiByteToWideChar(CP_UTF8, 0, text, bytes, &s[0], bytes)));
         return anyPart(s);
     }
@@ -650,7 +649,7 @@ wstring listLine(const Value& v, const Search& search) {
 // One per thread. The buffers are members: thread_local crashes in a static MinGW build.
 class Scanner {
 public:
-    // Leaves its result unfinished once stop is set.
+    // Stops early when stop is set, the result is incomplete then.
     explicit Scanner(const Search& search, const std::atomic<bool>* stop = nullptr)
         : search_(search), stop_(stop) {}
 
@@ -787,7 +786,7 @@ void plan(Scanner& scanner, const Node& node, HKEY key, int levels, std::vector<
     tasks[mine].result.unreadable = std::move(problems.unreadable);
 }
 
-// Waits for its threads, also when an error ends the search early.
+// Stops and joins the threads, also after an exception.
 struct Workers {
     std::vector<std::thread> threads;
     std::atomic<bool> stop{false};
@@ -798,14 +797,13 @@ struct Workers {
     }
 };
 
-// Calls show(result) on this thread, in the order of the tasks, as soon as each is ready.
-// Ends early and returns false if show does.
+// Calls show(result) on this thread, in task order. Stops and returns false if show returns false.
 template <class Show>
 bool runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
     const unsigned threadCount = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
     std::atomic<size_t> next{0}, done{0};
     std::vector<std::atomic<bool>> ready(tasks.size());
-    Workers workers; // last, so its threads end before what they use
+    Workers workers; // declared last, so the threads end first
     for (unsigned t = 0; t < threadCount; ++t)
         workers.threads.emplace_back([&] {
             try {
@@ -821,7 +819,7 @@ bool runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
 
     bool showPercent = isConsole(STD_ERROR_HANDLE);
     const bool piped = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE;
-    bool percent = false; // is it on the screen?
+    bool percent = false; // currently shown
     const auto clearPercent = [&] {
         if (percent) print(L"\r    \r");
         percent = false;
@@ -831,12 +829,12 @@ bool runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
         for (; shown < tasks.size() && ready[shown]; ++shown) {
             if (!tasks[shown].result.list.empty()) {
                 clearPercent();
-                // the next program, such as more, writes on the same screen when it likes
+                // more prints to the same console
                 if (piped) showPercent = false;
             }
             if (!show(std::move(tasks[shown].result))) return false;
         }
-        if (shown == tasks.size() || workers.stop) break; // stop: out of memory
+        if (shown == tasks.size() || workers.stop) break; // out of memory
         if (showPercent && ms >= 1000 && ms % 200 == 0) {
             print(L"\r" + to_wstring(done * 100 / tasks.size()) + L"%");
             percent = true;
@@ -1005,7 +1003,7 @@ Options parseArguments(const std::vector<wstring>& args) {
                                     (a[n] == L'x' ? L" needs a key after it." : L" needs a file name after it.")};
                     ++i;
                     if (a[n] == L'o' && !o.file.empty())
-                        throw Error{L"It can only save to one -o file at a time."};
+                        throw Error{L"Only one -o file is possible."};
                     if (a[n] == L'x')
                         o.skip.push_back(args[i]);
                     else
@@ -1081,11 +1079,11 @@ void printTotal(Result& total, bool listUnreadable) {
 // asking: started by double-click. Asks before saving, and saves next to the program because the
 // current folder can be System32.
 ExitCode run(const Options& o, bool asking) {
-    if (o.text.empty()) throw Error{L"What should it search for? Give it a text."};
+    if (o.text.empty()) throw Error{L"No text to search for."};
     const wstring ending = o.file.size() > 4 ? upper(o.file.substr(o.file.size() - 4)) : L"";
     const bool isList = ending == L".TXT";
     if (!o.file.empty() && !isList && ending != L".REG")
-        throw Error{L"The file after -o has to end in .reg, or in .txt for a plain list."};
+        throw Error{L"The file name after -o must end in .reg or .txt."};
     if (o.protectedKeys) enableBackupRight();
 
     const bool wantReg = asking || o.save || (!o.file.empty() && !isList);
@@ -1118,7 +1116,7 @@ ExitCode run(const Options& o, bool asking) {
 
     Result total; // without the texts
     bool savable = false;
-    const auto show = [&](const Result r) { // a copy of its own, freed after each call
+    const auto show = [&](const Result r) { // by value, frees it after each call
         try {
             reg.write(r.reg);
         } catch (const Error& e) {
@@ -1135,7 +1133,7 @@ ExitCode run(const Options& o, bool asking) {
         total.keys += r.keys;
         total.unsavable += r.unsavable;
         total.unreadable.insert(total.unreadable.end(), r.unreadable.begin(), r.unreadable.end());
-        // a pipe can close early, that is no error: more, for example. Go on only for a file or -u
+        // The pipe was closed, by q in more for example. Only continue for a file or -u.
         return shown || output != FILE_TYPE_PIPE || wantReg || isList || o.unreadable;
     };
     if (!tasks.empty() && !runTasks(tasks, search, show)) return kFound;
@@ -1172,7 +1170,7 @@ int wmain(int argc, wchar_t** argv) {
         code = run(o, asking);
     } catch (const Error& e) {
         print(e.text + L"\n");
-    } catch (const std::exception&) { // bad_alloc, or Windows has no more threads
+    } catch (const std::exception&) { // bad_alloc, or no thread could be started
         print(L"Too many matches, the memory is full. Try a longer text, or search one key.\n");
     }
     DWORD ids[2];

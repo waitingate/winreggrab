@@ -1,9 +1,8 @@
 # winreggrab
 
-Regedit's search stops at every match and makes you press F3 for the next
-one. This one searches the whole registry in one go, shows everything it
-found, and can save it all to a .reg file. Double-click that file later and
-the values are back.
+Searches the whole Windows registry and lists all matches, so you don't have
+to press F3 for each one like in Regedit. It can save them to a .reg file.
+Double-click that file to put the values back.
 
 Period: 2026-12-26 .. now
 
@@ -37,7 +36,7 @@ It looks in key names, value names and data. To look in only some of them
     -v    value names
     -d    data
 
-What you type, and what it finds:
+Examples of what it finds:
 
     x567       x567, my_x567_ip, X567
     x567*      x567, x567_ip
@@ -56,7 +55,7 @@ For scripts, the exit code is 0 if it found something, 1 if not, 2 if
 something went wrong.
 
 
-## Good to know
+## Notes
 
 It only reads the registry, and it won't overwrite a file that is already
 there.
@@ -74,26 +73,24 @@ the paths of keys.
 
 ## Before you import a .reg file
 
-Read it first. Importing overwrites the values you have now. It doesn't
-remove values that were added since, and it doesn't bring back permissions.
+Read it first, importing overwrites the values you have now. Values added
+since then stay, and permissions are not restored.
 
 A full search saves your own settings under HKEY_USERS\S-1-5-..., which only
 fits this PC. If the file is for another PC, search HKCU instead. Settings of
 other users are found only while they are signed in.
 
-Look through the file before you give it to anyone. It can hold personal
-data, and with -a even passwords. A file saved with -a can only be opened by
-you and by administrators (on NTFS drives). That doesn't cover a list you
-redirect with >, so use -o there.
+Check the file before you share it. It can contain personal data, and with -a
+also passwords. A file saved with -a can only be opened by you and by
+administrators (NTFS drives only). A list redirected with > is not protected,
+use -o for that.
 
 
 ## History
 
-2026-12-29  2.2.1: finds non-English text stored as UTF-8 in binary data.
-            -o takes only .reg and .txt files. No longer misses values in a
-            key that changes while it is read.
-2026-12-29  2.2.0: shows and saves matches during the search where it can,
-            still in registry order. Stops at once if saving fails.
+2026-12-29  2.2.1: finds UTF-8 text in binary data. -o only takes .reg and
+            .txt. Fixes for keys that change during the search.
+2026-12-29  2.2.0: shows matches during the search. Not released.
 2026-12-27  2.1.3: files saved with -a are closed to other users.
 2026-12-27  2.1.2: clearer help and messages. More fixes for -x, one for -c,
             and a crash on keys with a hidden zero in the name.
