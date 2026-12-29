@@ -4,7 +4,7 @@ Searches the whole Windows registry and lists all matches, so you don't have
 to press F3 for each one like in Regedit. It can save them to a .reg file.
 Double-click that file to put the values back.
 
-Period: 2026-12-26 .. now
+Period: 2026-12-26 .. 2026-12-29
 
 
 ## Files
