@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <sddl.h>
+#include <winternl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <cwchar>
 #include <exception>
+#include <memory>
 #include <new>
 #include <string>
 #include <thread>
@@ -24,13 +26,15 @@
 extern "C" int _dowildcard;
 int _dowildcard = 0;
 
+extern "C" NTSTATUS NTAPI NtQueryKey(HANDLE, int, void*, ULONG, ULONG*); // not in winternl.h
+
 namespace {
 
 using std::to_wstring;
 using std::wstring;
 using Number = unsigned long long;
 
-const wchar_t kVersion[] = L"winreggrab 2.2.1\n";
+const wchar_t kVersion[] = L"winreggrab 2.3.0\n";
 
 const wchar_t kHelp[] =
     L"winreggrab TEXT [KEY] [options]\n"
@@ -143,17 +147,30 @@ bool writeText(HANDLE out, const wstring& s, bool console) {
     return true;
 }
 
+// Has the reader closed the pipe? An empty write would tell too, but it can disturb the reader.
+bool isPipeClosed(HANDLE pipe) {
+    IO_STATUS_BLOCK status;
+    ULONG info[10]; // FILE_PIPE_LOCAL_INFORMATION
+    return !NtQueryInformationFile(pipe, &status, info, sizeof info, FilePipeLocalInformation) &&
+           info[8] == 4; // closing
+}
+
 // The list goes to stdout, the rest to stderr.
 bool print(const wstring& s, DWORD stream = STD_ERROR_HANDLE) {
     return writeText(GetStdHandle(stream), s, isConsole(stream));
 }
 
 wstring readLine() {
+    const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     wchar_t buf[512];
-    DWORD n = 0;
-    ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), buf, 512, &n, nullptr);
-    while (n && (buf[n - 1] == L'\r' || buf[n - 1] == L'\n')) --n;
-    return wstring(buf, n);
+    wstring line;
+    // a long line comes in pieces, the rest would answer the next question
+    for (DWORD n = 0; ReadConsoleW(in, buf, 512, &n, nullptr) && n;) {
+        line.append(buf, n);
+        if (n < 512 || line.back() == L'\n') break;
+    }
+    while (!line.empty() && (line.back() == L'\r' || line.back() == L'\n')) line.pop_back();
+    return line;
 }
 
 // Drops earlier key presses: an Enter during the search is no answer.
@@ -193,7 +210,10 @@ public:
 
     LSTATUS open(HKEY parent, const wstring& path, DWORD options = 0) {
         close();
-        const REGSAM access = KEY_READ | KEY_WOW64_64KEY;
+        // Windows would cut the path at the zero and open another key
+        if (path.find(L'\0') != wstring::npos) return ERROR_INVALID_NAME;
+        // KEY_READ asks for more than that, and some keys refuse it
+        const REGSAM access = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY;
         LSTATUS e = RegOpenKeyExW(parent, path.c_str(), options, access, &handle_);
         if (e == ERROR_ACCESS_DENIED && backupRight)
             e = RegOpenKeyExW(parent, path.c_str(), options | REG_OPTION_BACKUP_RESTORE, access,
@@ -210,6 +230,22 @@ public:
         return !RegQueryValueExW(handle_, L"SymbolicLinkValue", nullptr, &type, nullptr,
                                  nullptr) &&
                type == REG_LINK;
+    }
+
+    // The path in HKLM or HKU, the same for all names of the key. Empty if Windows doesn't tell.
+    wstring realPath() const {
+        struct Name {
+            ULONG size;
+            wchar_t text[32767];
+        };
+        const auto name = std::make_unique<Name>(); // too big for the stack
+        ULONG size;
+        if (NtQueryKey(handle_, 3, name.get(), sizeof(Name), &size)) return L"";
+        const wstring path(name->text, name->size / 2);
+        const wstring machine = L"\\REGISTRY\\MACHINE", users = L"\\REGISTRY\\USER";
+        if (isInside(path, machine)) return L"HKEY_LOCAL_MACHINE" + path.substr(machine.size());
+        if (isInside(path, users)) return L"HKEY_USERS" + path.substr(users.size());
+        return L"";
     }
 
 private:
@@ -237,12 +273,31 @@ const Root kRoots[] = {
 struct Node {
     const Root* root = nullptr;
     wstring path;
-    bool whole = false;  // a key name matched: take everything
-    bool inLink = false; // reached through a link
+    bool whole = false; // a key name matched: take everything
+    // When searching one key: its path without links, and where the links on the way here lead
+    wstring real = L"";
+    std::vector<wstring> followed = {};
 
     wstring fullPath() const { return joinPath(root->longName, path); }
-    LSTATUS open(RegKey& key) const { return key.open(root->handle, path); }
+    // Shows HKLM\SOFTWARE\Classes and HKCU\Software\Classes as one.
+    bool inHkcr() const { return root->handle == HKEY_CLASSES_ROOT; }
+
+    LSTATUS open(RegKey& key) const {
+        const LSTATUS e = key.open(root->handle, path);
+        const size_t slash = path.rfind(L'\\');
+        if (e != ERROR_FILE_NOT_FOUND || !inHkcr() || slash == wstring::npos) return e;
+        // HKCR\WOW6432Node\AppID is a link. What only HKCU has in there is found from the key
+        // above it, but not by the whole path
+        Node above = *this;
+        above.path.resize(slash);
+        RegKey parent;
+        const LSTATUS error = above.open(parent);
+        return error ? error : key.open(parent.get(), path.substr(slash + 1));
+    }
 };
+
+// It was there a moment ago, another program has deleted it.
+bool isGone(LSTATUS e) { return e == ERROR_FILE_NOT_FOUND || e == ERROR_KEY_DELETED; }
 
 // Takes HKCU\Software, HKCU:\Software and Computer\HKEY_CURRENT_USER\Software.
 bool parseKey(wstring key, Node& node) {
@@ -261,32 +316,43 @@ bool parseKey(wstring key, Node& node) {
             node.path = slash < key.size() ? key.substr(slash + 1) : L"";
             return true;
         }
-    return false;
+    // Regedit has the word for Computer in its own language
+    return upper(key.substr(slash)).find(L"\\HKEY_") == 0 && parseKey(key.substr(slash + 1), node);
 }
 
 // Subkeys and values are read by index. If another program adds or deletes one, the indexes shift
 // and an entry can be skipped or read twice. So a changed key is read again, at most 5 rounds, and
-// use() is called for new names only. read(index) puts the name of an entry into name.
+// use() is called for new names only. Each round also goes back from the last index to the first,
+// where a deleted entry can't hide another one. Windows doesn't tell of every change in HKCR, so
+// there it stops when it finds nothing new. read(index) puts the name of an entry into name.
 template <class Read, class Use>
-LSTATUS forEachName(HKEY key, const wstring& name, Read read, Use use) {
+LSTATUS forEachName(HKEY key, bool inHkcr, const wstring& name, Read read, Use use) {
     std::unordered_set<wstring> seen;
+    const auto readNew = [&](DWORD index) {
+        const LSTATUS e = read(index);
+        if (!e && seen.insert(name).second) use();
+        return e;
+    };
     for (int round = 0; round < 5; ++round) {
         FILETIME began, written = {};
         GetSystemTimeAsFileTime(&began);
+        DWORD i = 0;
         LSTATUS e;
-        for (DWORD i = 0; !(e = read(i)); ++i)
-            if (seen.insert(name).second) use();
+        while (!(e = readNew(i))) ++i;
         if (e != ERROR_NO_MORE_ITEMS) return e;
         if (seen.empty()) break;
         RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                          nullptr, nullptr, &written);
-        if (CompareFileTime(&written, &began) < 0) break;
+        if (!inHkcr && CompareFileTime(&written, &began) < 0) break;
+        const size_t before = seen.size();
+        while (i) readNew(--i);
+        if (inHkcr && seen.size() == before) break;
     }
     return ERROR_SUCCESS;
 }
 
 // Those it could read, if there is an error.
-std::vector<wstring> subkeyNames(HKEY key, LSTATUS* error = nullptr) {
+std::vector<wstring> subkeyNames(HKEY key, bool inHkcr = false, LSTATUS* error = nullptr) {
     std::vector<wstring> names;
     wstring name;
     const auto read = [&](DWORD index) {
@@ -297,7 +363,7 @@ std::vector<wstring> subkeyNames(HKEY key, LSTATUS* error = nullptr) {
         if (!e) name.assign(buf, length);
         return e;
     };
-    const LSTATUS e = forEachName(key, name, read, [&] { names.push_back(name); });
+    const LSTATUS e = forEachName(key, inHkcr, name, read, [&] { names.push_back(name); });
     if (error) *error = e;
     return names;
 }
@@ -349,14 +415,18 @@ wstring currentUserSid() {
 // Keys to skip. A key can have two names, so compare under one.
 class Excluded {
 public:
+    // inHkcr: the search is in HKEY_CLASSES_ROOT.
+    explicit Excluded(bool inHkcr) : renames_(makeRenames(inHkcr)) {}
+
     void add(const Node& node) {
         const wstring full = upper(node.fullPath());
         const wstring key = oneName(full);
         keys_.push_back(key);
+        if (!node.real.empty()) keys_.push_back(oneName(upper(node.real)));
         // a key below this one can have its other name outside: HKCU\Software\Classes
         for (const auto& [from, to] : renames_)
             if (isInside(from, key)) keys_.push_back(to);
-        if (node.root->handle != HKEY_CLASSES_ROOT) return;
+        if (!node.inHkcr()) return;
         // HKCR shows these two as one
         const wstring rest = full.substr(wcslen(node.root->longName));
         keys_.push_back(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\CLASSES" + rest);
@@ -365,22 +435,27 @@ public:
 
     bool contains(const Node& node) const {
         if (keys_.empty()) return false;
-        const wstring path = oneName(upper(node.fullPath()));
-        return std::any_of(keys_.begin(), keys_.end(),
-                           [&](const wstring& key) { return isInside(path, key); });
+        return contains(node.fullPath()) || (!node.real.empty() && contains(node.real));
     }
 
-private:
-    using Renames = std::vector<std::pair<wstring, wstring>>;
-
+    // Takes a full path in upper case.
     wstring oneName(wstring path) const {
         for (const auto& [from, to] : renames_)
             if (isInside(path, from)) path = to + path.substr(from.size());
         return path;
     }
 
+private:
+    using Renames = std::vector<std::pair<wstring, wstring>>;
+
+    bool contains(const wstring& fullPath) const {
+        const wstring path = oneName(upper(fullPath));
+        return std::any_of(keys_.begin(), keys_.end(),
+                           [&](const wstring& key) { return isInside(path, key); });
+    }
+
     // In this order: a later one can apply to the result of an earlier one.
-    Renames makeRenames() const {
+    Renames makeRenames(bool inHkcr) const {
         const wstring system = L"HKEY_LOCAL_MACHINE\\SYSTEM\\";
         const wstring profiles = system + L"CURRENTCONTROLSET\\HARDWARE PROFILES\\";
         Renames renames = {{L"HKEY_CURRENT_USER", user_}};
@@ -400,13 +475,17 @@ private:
             {L"HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432NODE\\CLASSES",
              L"HKEY_LOCAL_MACHINE\\SOFTWARE\\CLASSES\\WOW6432NODE"},
         });
+        if (inHkcr) { // so that a link and its target have the same name there
+            renames.push_back({L"HKEY_LOCAL_MACHINE\\SOFTWARE\\CLASSES", L"HKEY_CLASSES_ROOT"});
+            renames.push_back({user_ + classes, L"HKEY_CLASSES_ROOT"});
+        }
         return renames;
     }
 
     std::vector<wstring> keys_;
     const wstring user_ = L"HKEY_USERS\\" + upper(currentUserSid()); // what HKCU points to
     // Made once, contains() runs for every key. After user_, which it uses.
-    const Renames renames_ = makeRenames();
+    const Renames renames_;
 };
 
 wstring utf16Text(const BYTE* data, size_t size) {
@@ -445,6 +524,8 @@ bool fitsPattern(const wstring& s, const wstring& pattern) {
             star = p++;
             retry = i;
         } else if (p < pattern.size() && (pattern[p] == L'?' || pattern[p] == s[i])) {
+            // some letters are a pair
+            if (pattern[p] == L'?' && i + 1 < s.size() && IS_SURROGATE_PAIR(s[i], s[i + 1])) ++i;
             ++p;
             ++i;
         } else if (star != wstring::npos) { // give the last * one more letter
@@ -485,7 +566,9 @@ public:
           pattern_(!o.exact && o.text.find_first_of(L"*?") != wstring::npos),
           contains_(!o.exact && !pattern_), isPath_(o.text.find(L'\\') != wstring::npos),
           isNumber_(!pattern_ && parseNumber(o.text, number_)),
-          isAscii_(std::all_of(o.text.begin(), o.text.end(), [](wchar_t c) { return c < 128; })) {}
+          isAscii_(std::all_of(o.text.begin(), o.text.end(), [&](wchar_t c) {
+              return c < 128 && !(pattern_ && c == L'?'); // ? can be any letter
+          })) {}
 
     bool key(const Node& node) const {
         if (!o_.keyNames) return false;
@@ -503,12 +586,24 @@ public:
         if (o_.valueNames && test(fold(v.name))) return true;
         if (!o_.data) return false;
         if (v.isNumber()) return number(v.number());
-        if (v.isText()) return anyPart(v.text());
+        if (v.isText()) return matches(v.text());
         return !o_.skipBinary && bytes(v.data, v.size);
     }
 
-    // Where a long text matched.
-    size_t find(const wstring& s) const { return contains_ ? fold(s).find(needle_) : 0; }
+    // Then WOW6432Node\Policies has to be found under this name, although it is a link.
+    bool comparesPaths() const { return o_.keyNames && isPath_; }
+
+    // Where the text matches, or npos. Zeros separate the texts of a list.
+    size_t find(const wstring& s) const {
+        const wstring folded = fold(s);
+        if (contains_) return folded.find(needle_);
+        for (size_t i = 0;;) {
+            const size_t end = std::min(folded.find(L'\0', i), folded.size());
+            if (test(folded.substr(i, end - i))) return pattern_ ? folded.find(plainPart(), i) : i;
+            i = end + 1;
+            if (i >= folded.size()) return wstring::npos;
+        }
+    }
 
 private:
     wstring fold(const wstring& s) const { return o_.matchCase ? s : upper(s); }
@@ -521,32 +616,37 @@ private:
     // Whole numbers only: 80 is not in 8080.
     bool number(Number n) const {
         if (isNumber_) return n == number_;
-        return pattern_ && (test(fold(to_wstring(n))) || test(fold(hex(n))));
+        if (!pattern_) return false;
+        const wstring inHex = fold(hex(n));
+        // *x64 doesn't look for the x of 0x64
+        return test(to_wstring(n)) ||
+               (test(inHex) &&
+                (needle_.compare(0, 2, inHex, 0, 2) == 0 || test(inHex.substr(2))));
     }
 
-    // Zeros separate the texts of a list.
-    bool anyPart(const wstring& s) const {
-        const wstring folded = fold(s);
-        if (contains_) return test(folded);
-        for (size_t i = 0;;) {
-            const size_t end = std::min(folded.find(L'\0', i), folded.size());
-            if (test(folded.substr(i, end - i))) return true;
-            i = end + 1;
-            if (i >= folded.size()) return false;
-        }
+    // The first part of the pattern without * and ?.
+    wstring plainPart() const {
+        const size_t from = std::min(needle_.find_first_not_of(L"*?"), needle_.size());
+        return needle_.substr(from, needle_.find_first_of(L"*?", from) - from);
     }
+
+    bool matches(const wstring& s) const { return find(s) != wstring::npos; }
 
     // Text in binary data: UTF-16 at an even or odd offset, Latin-1 or UTF-8.
     bool bytes(const BYTE* data, size_t size) const {
         for (size_t start = 0; start < 2 && start < size; ++start)
-            if (anyPart(utf16Text(data + start, size - start))) return true;
-        if (anyPart(wstring(data, data + size))) return true;
+            if (matches(utf16Text(data + start, size - start))) return true;
+        std::vector<BYTE> text(data, data + size);
+        // a single byte between zeros is no text of its own, but a letter of UTF-16 text
+        for (size_t i = 0; !contains_ && size > 1 && i < size; ++i)
+            if ((i == 0 || !text[i - 1]) && (i + 1 == size || !text[i + 1])) text[i] = 0;
+        if (matches(wstring(text.begin(), text.end()))) return true;
         if (isAscii_) return false; // same bytes in UTF-8
         const int bytes = static_cast<int>(size);
-        const char* text = reinterpret_cast<const char*>(data);
+        const char* utf8 = reinterpret_cast<const char*>(text.data());
         wstring s(size, L'\0'); // always enough
-        s.resize(static_cast<size_t>(MultiByteToWideChar(CP_UTF8, 0, text, bytes, &s[0], bytes)));
-        return anyPart(s);
+        s.resize(static_cast<size_t>(MultiByteToWideChar(CP_UTF8, 0, utf8, bytes, &s[0], bytes)));
+        return matches(s);
     }
 
     const Options& o_;
@@ -566,6 +666,11 @@ wstring quoted(const wstring& s) {
         r += c;
     }
     return r + L"\"";
+}
+
+// Data with a line end is written as bytes, but a name can't be.
+bool fitsRegFile(const wstring& name) {
+    return name.find_first_of(wstring(L"\0\r\n", 3)) == wstring::npos;
 }
 
 wstring hexBytes(const Value& v) {
@@ -597,6 +702,7 @@ struct Search {
     Matcher matcher;
     Excluded excluded;
     bool followLinks;
+    wstring start; // the key that is searched, if it is one
     bool wantReg;
     bool cutLong; // long data in the list
 };
@@ -640,19 +746,17 @@ public:
 
     void scan(const Node& node, bool deep, Result& out) {
         RegKey key;
-        if (node.open(key))
-            out.unreadable.push_back(node.fullPath());
-        else
-            scan(node, key.get(), deep, out);
+        if (!isGone(node.open(key))) scan(node, key.get(), deep, out);
     }
 
     // Links are skipped, a full search finds their targets anyway. CurrentControlSet is the
-    // exception: it is searched, its target is not. In one key links are followed, once.
+    // exception: it is searched, its target is not. A search in one key follows the links that lead
+    // out of it. visit() gets a null handle if the key can't be opened.
     template <class Visit>
     void forEachChild(const Node& node, HKEY key, Result& out, Visit visit) {
         LSTATUS error;
-        const std::vector<wstring> names = subkeyNames(key, &error);
-        if (error) out.unreadable.push_back(node.fullPath());
+        const std::vector<wstring> names = subkeyNames(key, node.inHkcr(), &error);
+        if (error && !isGone(error)) out.unreadable.push_back(node.fullPath());
         const bool isSystem = upper(node.fullPath()) == L"HKEY_LOCAL_MACHINE\\SYSTEM";
         for (const wstring& name : names) {
             if (stop_ && *stop_) return;
@@ -662,30 +766,45 @@ public:
 
             Node next = node;
             next.path = joinPath(node.path, name);
+            if (!node.real.empty()) next.real = joinPath(node.real, name);
             if (search_.excluded.contains(next)) continue;
-            // Windows would cut the name at the zero and open another key, or this one again
-            if (name.find(L'\0') != wstring::npos) {
-                out.unreadable.push_back(next.fullPath());
-                continue;
-            }
+            next.whole = node.whole || search_.matcher.key(next);
             RegKey child;
             LSTATUS e = child.open(key, name, REG_OPTION_OPEN_LINK);
             if (!e && child.isLink()) {
-                if (!isCurrent && (!search_.followLinks || node.inLink)) continue;
-                next.inLink = node.inLink || !isCurrent;
+                if (!isCurrent && !search_.followLinks) continue;
                 e = child.open(key, name);
+                if (!e && !isCurrent && !follow(next, child.realPath())) continue;
             }
-            if (e) {
-                out.unreadable.push_back(next.fullPath());
-                continue;
-            }
-            next.whole = node.whole || search_.matcher.key(next);
-            visit(next, child.get());
+            if (!isGone(e)) visit(next, child.get());
         }
     }
 
 private:
+    // Is there something new behind the link? Not if it leads to a key that is skipped or searched
+    // anyway, or back to where it came from.
+    bool follow(Node& link, const wstring& target) const {
+        link.real = target;
+        if (search_.excluded.contains(link)) return false;
+        const wstring to = search_.excluded.oneName(upper(target));
+        // a key that is taken whole needs all that is in it
+        if (!link.whole && !search_.matcher.comparesPaths() && isInside(to, search_.start))
+            return false;
+        for (const wstring& before : link.followed)
+            if (isInside(to, before)) return false;
+        link.followed.push_back(to);
+        return true;
+    }
+
+    // key is null if it can't be opened, but its name can match all the same.
     void scan(const Node& node, HKEY key, bool deep, Result& out) {
+        if (!key) {
+            out.unreadable.push_back(node.fullPath());
+            if (!node.whole) return;
+            ++out.keys;
+            out.list += printable(node.fullPath()) + L"\n    (not readable)\n";
+            return;
+        }
         scanValues(node, key, out);
         if (deep)
             forEachChild(node, key, out, [&](const Node& child, HKEY handle) {
@@ -694,22 +813,22 @@ private:
     }
 
     void scanValues(const Node& node, HKEY key, Result& out) {
-        const bool badPath = hasControl(node.path);
+        const bool badPath = !fitsRegFile(node.path);
         wstring reg, list;
         size_t found = 0, bad = 0;
         Value v;
         const auto read = [&](DWORD index) { return readValue(key, index, v); };
-        const LSTATUS e = forEachName(key, v.name, read, [&] {
+        const LSTATUS e = forEachName(key, node.inHkcr(), v.name, read, [&] {
             if (!node.whole && !search_.matcher.value(v)) return;
             ++found;
             list += listLine(v, search_);
-            if (badPath || hasControl(v.name))
+            if (badPath || !fitsRegFile(v.name))
                 ++bad;
             else if (search_.wantReg)
                 reg += (v.name.empty() ? L"@" : quoted(v.name)) + L"=" + regData(v) + L"\r\n";
         });
         const wstring path = node.fullPath();
-        if (e) out.unreadable.push_back(path);
+        if (e && !isGone(e)) out.unreadable.push_back(path);
         if (!found && !node.whole) return;
         ++out.keys;
         out.values += found;
@@ -754,8 +873,9 @@ struct Task {
 // Splits the top levels, so the threads can share the big branches.
 void plan(Scanner& scanner, const Node& node, HKEY key, int levels, std::vector<Task>& tasks) {
     const size_t mine = tasks.size();
-    tasks.push_back({node, levels == 0, {}});
-    if (levels == 0) return;
+    const bool deep = levels == 0 || !key; // null: the task will try to open it again
+    tasks.push_back({node, deep, {}});
+    if (deep) return;
     Result problems;
     scanner.forEachChild(node, key, problems, [&](const Node& child, HKEY handle) {
         plan(scanner, child, handle, levels - 1, tasks);
@@ -864,15 +984,26 @@ public:
 
     bool isOpen() const { return handle_ != INVALID_HANDLE_VALUE; }
 
-    void create(const wstring& path) {
+    void create(const wstring& path, bool isDefault = false) {
         wchar_t full[32768];
         const DWORD n = GetFullPathNameW(path.c_str(), 32768, full, nullptr);
-        path_ = n && n < 32768 ? full : path;
+        const wstring wanted = n && n < 32768 ? full : path;
+        // Windows would write to a hidden stream and show an empty file
+        if (wanted.find(L':', wanted.rfind(L'\\') + 1) != wstring::npos)
+            throw Error{L"A file name can't have a colon: " + path};
         SECURITY_ATTRIBUTES security = {sizeof security, nullptr, FALSE};
         if (backupRight) security.lpSecurityDescriptor = privateAccess();
-        handle_ = CreateFileW(path_.c_str(), GENERIC_WRITE | DELETE, 0, &security, CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-        const DWORD e = GetLastError();
+        const auto open = [&](const wstring& name) {
+            path_ = name;
+            handle_ = CreateFileW(path_.c_str(), GENERIC_WRITE | DELETE, 0, &security, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+            return GetLastError();
+        };
+        const DWORD e = open(wanted);
+        // the same search a second ago has the same default name
+        for (int i = 2; isDefault && !isOpen() && i < 100; ++i)
+            open(wanted.substr(0, wanted.size() - 4) + L"_" + to_wstring(i) + L".reg");
+        if (!isOpen()) path_ = wanted;
         LocalFree(security.lpSecurityDescriptor);
         if (!isOpen())
             throw Error{e == ERROR_FILE_EXISTS
@@ -945,17 +1076,18 @@ private:
 // Empty if not wanted.
 struct FileNames {
     wstring reg, list;
+    bool isDefault = false; // reg is a default name
 };
 
 FileNames chooseFiles(const Options& o, bool asking) {
     // the current folder can be System32 after a double-click
-    if (asking) return {joinPath(programFolder(), defaultName(o.text)), L""};
+    if (asking) return {joinPath(programFolder(), defaultName(o.text)), L"", true};
     FileNames files;
-    if (o.save) files.reg = defaultName(o.text);
+    if (o.save) files = {defaultName(o.text), L"", true};
     if (o.file.empty()) return files;
     const wstring ending = o.file.size() > 4 ? upper(o.file.substr(o.file.size() - 4)) : L"";
     if (ending == L".REG")
-        files.reg = o.file;
+        files = {o.file, L""};
     else if (ending == L".TXT")
         files.list = o.file;
     else
@@ -983,7 +1115,7 @@ public:
         : wantReg_(!files.reg.empty()), wantList_(!files.list.empty()), asking_(asking),
           listUnreadable_(listUnreadable) {
         try {
-            if (wantReg_) reg_.create(files.reg);
+            if (wantReg_) reg_.create(files.reg, files.isDefault);
         } catch (const Error& e) {
             if (!asking_) throw;
             print(e.text + L"\nIt will search, but you can't save the result.\n");
@@ -1001,16 +1133,24 @@ public:
         }
         list_.write(r.list);
         const bool shown = print(r.list, STD_OUTPUT_HANDLE);
-        const DWORD output = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE));
-        if (!shown && output == FILE_TYPE_DISK)
+        const DWORD e = shown ? ERROR_SUCCESS : GetLastError();
+        const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+        const DWORD type = GetFileType(output);
+        const bool closed = type == FILE_TYPE_PIPE &&
+                            (e == ERROR_NO_DATA || e == ERROR_BROKEN_PIPE ||
+                             e == ERROR_PIPE_NOT_CONNECTED || isPipeClosed(output));
+        if (!shown && type == FILE_TYPE_DISK)
             throw Error{L"Can't write the list. Is the disk full?"};
+        if (!shown && type == FILE_TYPE_PIPE && !closed && !wantReg_ && !wantList_)
+            throw Error{L"Can't write the list to the pipe."};
         savable_ = savable_ || !r.reg.empty();
         total_.values += r.values;
         total_.keys += r.keys;
         total_.unsavable += r.unsavable;
         total_.unreadable.insert(total_.unreadable.end(), r.unreadable.begin(), r.unreadable.end());
-        // The pipe was closed, by q in more for example. Only continue for a file or -u.
-        return shown || output != FILE_TYPE_PIPE || wantReg_ || wantList_ || listUnreadable_;
+        // The pipe was closed, by q in more for example. Only continue for a file or -u, or if
+        // nothing was found yet: the exit code tells.
+        return !closed || !total_.keys || wantReg_ || wantList_ || listUnreadable_;
     }
 
     ExitCode finish() {
@@ -1018,14 +1158,14 @@ public:
         if (!total_.keys) return kNothing;
 
         if (list_.isOpen()) list_.keep();
-        bool save = wantReg_;
-        if (asking_)
-            save = reg_.isOpen() && savable_ &&
-                   upper(ask(L"Save? (y/N) ").substr(0, 1)) == L"Y";
+        bool save = reg_.isOpen();
+        if (asking_ && save && savable_)
+            save = upper(ask(L"Save? (y/N) ").substr(0, 1)) == L"Y";
         if (save && savable_) reg_.keep();
         if (save && total_.unsavable)
             throw Error{count(total_.unsavable, L"value") +
                         L" not saved, a .reg file can't hold the name."};
+        if (save && !savable_) throw Error{L"Nothing is saved, it can't read the keys it found."};
         if (!wantReg_ && !wantList_) print(L"To save this, run it again with -s.\n");
         return kFound;
     }
@@ -1044,7 +1184,8 @@ void setKey(Options& o, const wstring& word) {
     Node ignored;
     if (!parseKey(word, ignored))
         throw Error{L"\"" + word + L"\" is not a registry key. If it belongs to the " +
-                    (o.key.empty() ? L"text" : L"key") + L", use quotes: winreggrab \"" + o.text +
+                    (o.key.empty() ? L"text" : L"key") + L", use quotes: winreggrab " +
+                    (o.text[0] == L'-' ? L"-- \"" : L"\"") + o.text +
                     (o.key.empty() ? L" " : L"\" \"" + o.key + L" ") + word + L"\""};
     if (!o.key.empty()) throw Error{L"It can only search one key at a time."};
     o.key = word;
@@ -1128,8 +1269,22 @@ void mention32BitCopy(const Node& node) {
         return;
     const wstring copy = twin + node.path.substr(top.size());
     RegKey key;
-    if (!key.open(HKEY_LOCAL_MACHINE, copy, REG_OPTION_OPEN_LINK) && !key.isLink())
+    // through a link it can be the key itself, or one in it
+    if (!key.open(HKEY_LOCAL_MACHINE, copy) && !isInside(upper(key.realPath()), upper(node.real)))
         print(L"32-bit programs have their own copy, not searched now: HKLM\\" + copy + L"\n");
+}
+
+// A path from Regedit isn't always the one that is compared: HKCU is a part of HKEY_USERS.
+void mentionKey(const wstring& text, bool oneKey) {
+    if (text.find(L'\\') == wstring::npos) return;
+    for (const wchar_t* top : {L"", L"HKCU\\", L"HKLM\\"}) {
+        if (oneKey && *top) return; // the end of a path, and only looked for in that key
+        Node node;
+        RegKey key;
+        if (!parseKey(top + text, node) || node.path.empty() || node.open(key)) continue;
+        print(L"But there is such a key. To list it: winreggrab * \"" + node.fullPath() + L"\"\n");
+        return;
+    }
 }
 
 std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
@@ -1144,6 +1299,7 @@ std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
                     (e == ERROR_FILE_NOT_FOUND ? L". Is it spelled right?"
                                                : L" (error " + to_wstring(e) + L").")};
     node.path = storedPath(node.root->handle, node.path); // -c compares it
+    node.real = key.realPath();
     node.whole = isInMatch(node, matcher);
     mention32BitCopy(node);
     return {node};
@@ -1151,15 +1307,16 @@ std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
 
 // The keys after -x.
 Excluded skippedKeys(const Options& o, const Node& start) {
-    Excluded excluded;
+    Excluded excluded(start.inHkcr());
     for (const wstring& skip : o.skip) {
         Node node;
         RegKey key;
         if (!parseKey(skip, node) || node.open(key) == ERROR_FILE_NOT_FOUND)
             throw Error{L"Can't skip " + skip + L", there is no such key."};
         // HKCR mixes HKLM and HKCU, so their names don't say what to skip
-        if (start.root->handle == HKEY_CLASSES_ROOT && node.root->handle != HKEY_CLASSES_ROOT)
+        if (start.inHkcr() && !node.inHkcr())
             throw Error{L"When you search in HKCR, the key after -x has to be in HKCR too."};
+        node.real = key.realPath();
         excluded.add(node);
     }
     return excluded;
@@ -1174,8 +1331,9 @@ ExitCode run(const Options& o, bool asking) {
     const bool oneKey = !o.key.empty();
     const Matcher matcher(o);
     const std::vector<Node> starts = findStarts(o, matcher);
-    const Search search = {matcher, skippedKeys(o, starts[0]), oneKey, !files.reg.empty(),
-                           files.list.empty() && isConsole(STD_OUTPUT_HANDLE)};
+    const Excluded excluded = skippedKeys(o, starts[0]);
+    const Search search = {matcher, excluded, oneKey, excluded.oneName(upper(starts[0].real)),
+                           !files.reg.empty(), files.list.empty() && isConsole(STD_OUTPUT_HANDLE)};
     Report report(files, asking, o.unreadable);
 
     print(L"Searching...\n");
@@ -1188,7 +1346,10 @@ ExitCode run(const Options& o, bool asking) {
     }
     // by value, frees it after each call
     const auto show = [&](const Result r) { return report.add(r); };
-    return runTasks(tasks, search, show) ? report.finish() : kFound;
+    if (!runTasks(tasks, search, show)) return kFound;
+    const ExitCode code = report.finish();
+    if (code == kNothing && o.keyNames) mentionKey(o.text, oneKey);
+    return code;
 }
 
 } // namespace
@@ -1203,7 +1364,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         if (asking) {
-            print(wstring(kHelp) + L"\nSearch for: ");
+            print(wstring(kHelp) + L"\nSearch for (no quotes): ");
             o.text = readLine();
         }
         code = run(o, asking);

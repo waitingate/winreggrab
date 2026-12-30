@@ -46,6 +46,10 @@ try {
     $breaks = -join [char[]](0x85, 0x2028, 0x2029)
     $m.SetValue("x567_${breaks}[HKEY_CURRENT_USER]$breaks", "a${breaks}[HKEY_CURRENT_USER\Software\winreggrab_test\injected]${breaks}b")
     $m.SetValue('x567_'.PadRight(16383, 'n'), 'the longest name')
+    # only a zero and a line end can't be in a name in the .reg file
+    $odd = -join [char[]](1, 9, 27)
+    $m.SetValue("x567_$odd", "a${odd}b")
+    $m.CreateSubKey("x567_$odd").Close()
     $m.Close()
     # a key with the text in its name is saved whole, empty subkeys included
     New-Item "$ps\key_x567\sub\empty" -Force | Out-Null
@@ -93,11 +97,20 @@ try {
     Pop-Location
     $none = (& $exe x567 $key -o (Join-Path $dir 'missing\a.reg') 2>&1) -join "`n"
     Test-That 'wrong folder: exit 2 before searching' ($LASTEXITCODE -eq 2 -and -not $none.Contains('Searching'))
+    & $exe x567 $key -o (Join-Path $dir 'back:up.reg') *> $null
+    Test-That 'a colon in the file name: exit 2, no file' ($LASTEXITCODE -eq 2 -and -not (Test-Path (Join-Path $dir 'back')))
     $list = (& $exe 'winreggrab_test\KEY_x567' $key 2>$null) -join "`n"
     Test-That 'a text with a backslash finds key paths' ($list.Contains('key_x567\sub') -and -not $list.Contains('match'))
-    Set-ItemProperty "$ps\other" far (('a' * 300) + 'far_text' + ('b' * 300))
+    $said = (& $exe 'Computer\HKEY_CURRENT_USER\Software\winreggrab_test\other\' "$key\match" 2>&1) -join "`n"
+    Test-That 'a path that is not found: tells that there is such a key' ($LASTEXITCODE -eq 1 -and $said.EndsWith('* "HKEY_CURRENT_USER\Software\winreggrab_test\other"'))
+    foreach ($text in 'HKCU\no_such_key_9f3a', 'Software\Classes', '\') {
+        $said = (& $exe $text "$key\match" -k -e 2>&1) -join "`n"
+        Test-That "but not for $text" ($LASTEXITCODE -eq 1 -and -not $said.Contains('there is such a key'))
+    }
+    $far = ('a' * 300) + 'far_text' + ('b' * 300)
+    Set-ItemProperty "$ps\other" far $far
     $list = (& $exe far_text $key 2>$null) -join "`n"
-    Test-That 'a long text is shown where it matches' ($list.Contains('far_text'))
+    Test-That 'a long text is only cut in a console' ($list.Contains($far))
 
     # where to look and how to compare. Names returns the value names found, in order.
     $c = New-Item "$ps\compare" -Force
@@ -111,6 +124,7 @@ try {
     Set-ItemProperty "$ps\compare\q7key" inkey 1
     function Names {
         $out = & $exe @args "$key\compare" 2>$null
+        if ($LASTEXITCODE -notin 0, 1) { return "exit $LASTEXITCODE" }
         (@($out | Where-Object { $_ -match '^    (.+?) = ' } | ForEach-Object { ($_ -split ' = ')[0].Trim() }) | Sort-Object) -join ' '
     }
     function Test-Names($what, $got, $want) {
@@ -129,11 +143,14 @@ try {
     Test-Names 'q7?: one more character' (Names 'q7?') 'q7a'
     Test-Names '*q7* is the same as q7' (Names '*q7*') (Names q7)
     Test-Names '-e: exactly' (Names q7 -e) 'q7 list bytes'
+    Set-ItemProperty "$ps\compare" 'fits' 'aXq7Yb'
     Test-Names '-e: * and ? are plain' (Names 'a*q7?b' -e) 'literal'
+    Remove-ItemProperty "$ps\compare" 'fits'
+    Test-Names '-e: one letter of a text in binary data is no match' (Names a -e -d) ''
     Test-Names '-c: same case' (Names Q7 -c) 'Q7_ip'
     & $exe KEY_X567 "$key\KEY_X567" -k -c *> $null
     Test-That '-c: the case of the key, not as typed' ($LASTEXITCODE -eq 1)
-    $list = (& $exe key_x567 "$key\KEY_X567".ToUpper() -k -c 2>$null) -join "`n"
+    $list = (& $exe key_x567 "$key\KEY_X567".ToUpperInvariant() -k -c 2>$null) -join "`n"
     Test-That '-c finds a key typed in another case' ($list.Contains('winreggrab_test\key_x567\sub'))
     Test-Names '-t with a pattern' (Names 'q7*' -d -t) 'list'
     Test-Names 'text with a space' (Names 'q7 23') 'space'
@@ -148,16 +165,18 @@ try {
     New-Item -ItemType File 'q7_file.reg' | Out-Null
     Test-Names 'q7* is not replaced by file names' (Names 'q7*') 'q7 Q7_ip q7a list bytes inkey'
     Remove-Item 'q7_file.reg'
-    & $exe q7 -s "$key\compare" *> $null
-    Test-That '-s saves in the current folder' (@(Get-ChildItem 'q7_*.reg').Count -eq 1)
+    $codes = foreach ($i in 1..3) { & $exe q7 -s "$key\compare" *> $null; $LASTEXITCODE }
+    Test-That '-s saves in the current folder, also three times in a second' (@(Get-ChildItem 'q7_*.reg').Count -eq 3 -and "$codes" -eq '0 0 0')
     Pop-Location
 
-    foreach ($form in 'HKCU:\Software\winreggrab_test', 'Computer\HKEY_CURRENT_USER\Software\winreggrab_test') {
+    foreach ($form in 'HKCU:\Software\winreggrab_test', 'Computer\HKEY_CURRENT_USER\Software\winreggrab_test', "$cjk\HKEY_CURRENT_USER\Software\winreggrab_test") {
         & $exe x567 $form *> $null
         Test-That "key written as $($form.Split('\')[0])" ($LASTEXITCODE -eq 0)
     }
     $said = (& $exe x567 23 2>&1) -join "`n"
     Test-That 'a second word that is no key: exit 2 and the quoted form' ($LASTEXITCODE -eq 2 -and $said.Contains('"x567 23"'))
+    $said = (& $exe -- -x567 23 2>&1) -join "`n"
+    Test-That 'the same for a text with a -' ($LASTEXITCODE -eq 2 -and $said.Contains('-- "-x567 23"'))
     $said = (& $exe x567 HKCU\Software\my key 2>&1) -join "`n"
     Test-That 'a key with a space: the hint quotes the key' ($LASTEXITCODE -eq 2 -and $said.Contains('"x567" "HKCU\Software\my key"'))
     & $exe '*' HKCC -x 'HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current' *> $null
@@ -169,6 +188,26 @@ try {
                       ('HKU\.DEFAULT\Software', 'HKU\S-1-5-18'), ('HKU\S-1-5-18\Software', 'HKU\.DEFAULT')) {
         & $exe '*' $pair[0] -k -x $pair[1] *> $null
         Test-That "-x $($pair[1]) skips $($pair[0])" ($LASTEXITCODE -eq 1)
+    }
+    # these are links in every 64-bit Windows
+    foreach ($pair in ('HKLM\SOFTWARE\WOW6432Node\Policies', 'HKLM\SOFTWARE\Policies'),
+                      ('HKLM\SOFTWARE\Policies', 'HKLM\SOFTWARE\WOW6432Node\Policies'),
+                      ('HKCR\WOW6432Node\AppID', 'HKCR\AppID'), ('HKCR\AppID', 'HKCR\WOW6432Node\AppID')) {
+        & $exe '*' $pair[0] -k -x $pair[1] *> $null
+        Test-That "-x $($pair[1]) skips the link $($pair[0])" ($LASTEXITCODE -eq 1)
+    }
+    $fonts = 'SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion'
+    & $exe 'Arial (TrueType)' "HKLM\$fonts" -v -e *> $null
+    Test-That 'follows a link that leads out of the key' ($LASTEXITCODE -eq 0)
+    & $exe 'Arial (TrueType)' "HKLM\$fonts" -v -e -x 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts' *> $null
+    Test-That '-x skips a key behind a link' ($LASTEXITCODE -eq 1)
+    $list = (& $exe '*' 'HKLM\SYSTEM\CurrentControlSet\Hardware Profiles' -v 2>$null) -join "`n"
+    Test-That 'a link in the key does not list anything twice' ($LASTEXITCODE -in 0, 1 -and -not $list.Contains('Profiles\Current'))
+    & $exe 'Current\Software' 'HKLM\SYSTEM\CurrentControlSet\Hardware Profiles' -k -e *> $null
+    Test-That 'but a path through the link is found' ($LASTEXITCODE -eq 0)
+    foreach ($pair in ('Policies\Microsoft', $false), ('Classes\AppID', $false), ('Microsoft\Windows\CurrentVersion\Run', $true)) {
+        $said = (& $exe no_such_text_9f3a "HKLM\SOFTWARE\$($pair[0])" -v -e 2>&1) -join "`n"
+        Test-That "$($pair[0]) has a 32-bit copy: $($pair[1])" ($LASTEXITCODE -eq 1 -and $said.Contains('own copy') -eq $pair[1])
     }
     & $exe x567 HKCR\.txt -x HKLM\SOFTWARE\Classes\.txt *> $null
     Test-That '-x with another root in HKCR: exit 2' ($LASTEXITCODE -eq 2)
@@ -185,6 +224,10 @@ try {
     Test-Names 'a number: 64 bits' (Names 12345678901234 -d) 'big'
     Test-Names 'a number: not a part of one' (Names 808 -d) ''
     Test-Names 'a number: with a pattern' (Names '808*' -d) 'port'
+    Test-Names 'a number: with a hex pattern' (Names '0x1f*' -d) 'port'
+    Test-Names 'a number: with the end of the hex form' (Names '*f90' -d) 'port'
+    Test-Names 'a number: hex needs 0x or a * in front' (Names '1f9*' -d) ''
+    Test-Names 'a number: the x of 0x1f90 is no text' (Names '*x1f90' -d) ''
     Test-Names '-v leaves numbers out' (Names 8080 -v) ''
 
     # the list in a file
@@ -205,6 +248,10 @@ try {
         New-ItemProperty "$ps\compare" "in_$e" -PropertyType Binary -Value ([byte[]](,1 + [Text.Encoding]::$e.GetBytes($cjk + 'zq7'))) | Out-Null
     }
     Test-Names 'other letters in binary data' (Names ($cjk + 'ZQ7') -d) 'in_UTF8 in_Unicode'
+    Test-Names '? is one of them, UTF-8' (Names '???zq7' -d) 'in_UTF8'
+    Test-Names '? is one of them, UTF-16' (Names '??zq7' -d) 'in_Unicode'
+    Set-ItemProperty "$ps\compare" 'pair' ('zq8' + [char]::ConvertFromUtf32(0x1F600))
+    Test-Names '? is one of them, a pair' (Names 'zq8?' -d) 'pair'
     Test-Names '-t skips them' (Names ($cjk + 'zq7') -d -t) ''
 
     $said = (& $exe zq5 "$key\compare" -o (Join-Path $dir 'one.reg') -o (Join-Path $dir 'two.txt') 2>&1) -join "`n"
@@ -244,21 +291,43 @@ try {
         }
     }).AddArgument($busy).AddArgument($flag)
     $job = $changer.BeginInvoke()
-    $missed = 0; $twice = 0
-    foreach ($i in 1..60) { if (@(& $exe stay_zq8 "$key\busy" -k 2>$null).Count -ne 300) { $missed++ } }
-    foreach ($i in 1..20) {
-        $lines = @(& $exe come "$key\busy" 2>$null)
-        if (@($lines | Sort-Object -Unique).Count -ne $lines.Count) { $twice++ }
+    $missed = 0; $twice = 0; $gone = 0
+    try {
+        foreach ($i in 1..60) {
+            $out = @(& $exe stay_zq8 "$key\busy" -k 2>&1 | ForEach-Object { "$_" })
+            if (@($out -like '*stay_zq8*').Count -ne 300) { $missed++ }
+            if ($out -match 'not readable') { $gone++ }
+        }
+        foreach ($i in 1..20) {
+            $lines = @(& $exe come "$key\busy" 2>$null)
+            if (@($lines | Sort-Object -Unique).Count -ne $lines.Count) { $twice++ }
+        }
+    } finally { # also after Ctrl+C, or the key can't be deleted
+        $flag.stop = $true
+        [void]$changer.EndInvoke($job)
+        $changer.Dispose()
+        $busy.Close()
     }
-    $flag.stop = $true
-    [void]$changer.EndInvoke($job)
-    $changer.Dispose()
-    $busy.Close()
     Test-That 'finds everything in a key that is changing' ($missed -eq 0)
     if ($missed) { "      $missed of 60 searches missed a key" }
     Test-That 'lists nothing twice in a key that is changing' ($twice -eq 0)
     if ($twice) { "      $twice of 20 searches listed something twice" }
+    Test-That 'a key that has just been deleted is not "not readable"' ($gone -eq 0)
     Remove-Item "$ps\busy" -Recurse
+
+    # the values in front of those it looks for are deleted one by one
+    $missed = 0
+    foreach ($round in 1..5) {
+        $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\winreggrab_test\going')
+        foreach ($i in 1..4000) { $k.SetValue("go$i", 1) }
+        foreach ($i in 1..300) { $k.SetValue("stay_zq8_$i", 1) }
+        $deleter = [PowerShell]::Create().AddScript({ param($k) foreach ($i in 1..4000) { $k.DeleteValue("go$i") } }).AddArgument($k)
+        $job = $deleter.BeginInvoke()
+        try { if (@(& $exe stay_zq8 "$key\going" -v 2>$null).Count -ne 301) { $missed++ } }
+        finally { [void]$deleter.EndInvoke($job); $deleter.Dispose(); $k.Close() }
+        Remove-Item "$ps\going" -Recurse
+    }
+    Test-That 'finds every value while others are deleted' ($missed -eq 0)
 
     # RegCreateKeyEx allows 255 letters, NtCreateKey 256
     Add-Type -Namespace Winreggrab -Name Native -MemberDefinition @'
@@ -288,18 +357,32 @@ public static int Create(IntPtr parent, string name) {
     # a key that nobody may read; the owner can still change that back
     $open = { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\winreggrab_test\other', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions') }
     $everyone = [Security.Principal.SecurityIdentifier]'S-1-1-0'
-    $rule = [Security.AccessControl.RegistryAccessRule]::new($everyone, 'QueryValues', 'Deny')
-    $k = & $open
-    $acl = $k.GetAccessControl('Access'); $acl.AddAccessRule($rule); $k.SetAccessControl($acl); $k.Close()
-    try { $list = (& $exe x567 -u $key 2>&1) -join "`n" }
-    finally {
+    $closed = Join-Path $dir 'closed.reg'
+    function Test-Denied($right, $run) {
+        $rule = [Security.AccessControl.RegistryAccessRule]::new($everyone, $right, 'Deny')
         $k = & $open
-        $acl = $k.GetAccessControl('Access'); [void]$acl.RemoveAccessRule($rule); $k.SetAccessControl($acl); $k.Close()
+        $acl = $k.GetAccessControl('Access'); $acl.AddAccessRule($rule); $k.SetAccessControl($acl); $k.Close()
+        try { & $run }
+        finally {
+            $k = & $open
+            $acl = $k.GetAccessControl('Access'); [void]$acl.RemoveAccessRule($rule); $k.SetAccessControl($acl); $k.Close()
+        }
     }
-    Test-That '-u names keys that cannot be read' ($list -match '1 key not readable' -and $list -match 'winreggrab_test\\other')
+    Test-Denied 'QueryValues' {
+        $list = (& $exe x567 -u $key 2>&1) -join "`n"
+        Test-That '-u names keys that cannot be read' ($list -match '1 key not readable' -and $list -match 'winreggrab_test\\other')
+        $list = (& $exe other -k -e $key 2>$null) -join "`n"
+        Test-That 'finds the name of a key that cannot be read' ($LASTEXITCODE -eq 0 -and $list -match 'winreggrab_test\\other')
+        & $exe other -k -e $key -o $closed *> $null
+        Test-That 'but cannot save it: exit 2, no file' ($LASTEXITCODE -eq 2 -and -not (Test-Path $closed))
+    }
+    Test-Denied 'Notify' {
+        & $exe 'x 567' -d $key *> $null
+        Test-That 'reads a key that only allows reading' ($LASTEXITCODE -eq 0)
+    }
 
     # only in a window opened as administrator
-    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
+    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         $private = Join-Path $dir 'private.reg'
         & $exe x567 $key -a -o $private *> $null
         $sddl = (Get-Acl $private).GetSecurityDescriptorSddlForm('Access')
@@ -311,10 +394,12 @@ public static int Create(IntPtr parent, string name) {
     # closed in the middle of a search
     $cut = Join-Path $dir 'cut.reg'
     $p = Start-Process $exe "x567 -o `"$cut`"" -PassThru -WindowStyle Hidden
-    Start-Sleep -Milliseconds 1500
-    $running = -not $p.HasExited
-    if ($running) { $p.Kill() }
-    $p.WaitForExit()
+    try { Start-Sleep -Milliseconds 1500 }
+    finally { # also after Ctrl+C, which doesn't reach a hidden program
+        $running = -not $p.HasExited
+        if ($running) { $p.Kill() }
+        $p.WaitForExit()
+    }
     Test-That 'closed during a search: no half file' ($running -and -not (Test-Path $cut))
 
     # the first match must come in the first half of the search
@@ -322,22 +407,25 @@ public static int Create(IntPtr parent, string name) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process $exe 'Version -v -t' -PassThru -WindowStyle Hidden -RedirectStandardOutput $shown -RedirectStandardError (Join-Path $dir 'shown_err.txt')
     $first = $null
-    while (-not $p.HasExited -and ($null -eq $first -or $clock.ElapsedMilliseconds -le 2 * $first)) {
-        if ($null -eq $first -and (Test-Path $shown)) {
-            $f = [IO.File]::Open($shown, 'Open', 'Read', 'ReadWrite')
-            if ($f.Length) { $first = $clock.ElapsedMilliseconds }
-            $f.Close()
+    try {
+        while (-not $p.HasExited -and ($null -eq $first -or $clock.ElapsedMilliseconds -le 2 * $first)) {
+            if ($null -eq $first -and (Test-Path $shown)) {
+                $f = [IO.File]::Open($shown, 'Open', 'Read', 'ReadWrite')
+                if ($f.Length) { $first = $clock.ElapsedMilliseconds }
+                $f.Close()
+            }
+            Start-Sleep -Milliseconds 10
         }
-        Start-Sleep -Milliseconds 10
+    } finally {
+        $running = -not $p.HasExited
+        if ($running) { $p.Kill() }
+        $p.WaitForExit()
     }
-    $running = -not $p.HasExited
-    if ($running) { $p.Kill() }
-    $p.WaitForExit()
     Test-That 'shows matches during the search' ($null -ne $first -and $running)
     "      first match after $first ms"
 
-    # close the pipe after one line, like q in more
-    $info = [Diagnostics.ProcessStartInfo]::new($exe, 'Version -v -t')
+    # close the pipe after one line, like q in more. All matches are at the start, in HKLM\HARDWARE
+    $info = [Diagnostics.ProcessStartInfo]::new($exe, '~MHz -v -e')
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -349,6 +437,12 @@ public static int Create(IntPtr parent, string name) {
     $ended = $p.WaitForExit(120000)
     if (-not $ended) { $p.Kill(); $p.WaitForExit() }
     Test-That 'stops when the reader closes the pipe' ($ended -and $p.ExitCode -eq 0 -and -not $said.Result.Contains(' not readable'))
+    $info.Arguments = 'no_such_text_9f3a HKCU\Software'
+    $p = [Diagnostics.Process]::Start($info)
+    $p.StandardOutput.Close()
+    $said = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    Test-That 'but not before it has found something' ($p.ExitCode -eq 1 -and $said.Contains('Nothing found.'))
 
     Remove-Item "$ps\other" -Recurse
     $before = (Get-Dump $ps) -join "`n"
@@ -367,6 +461,8 @@ public static int Create(IntPtr parent, string name) {
     finally { $env:__COMPAT_LAYER = $layer }
     $after = if (Test-Path $ps) { (Get-Dump $ps) -join "`n" }
     Test-That 'the same with regedit' ($before -ceq $after)
+} catch {
+    Test-That "runs to the end: $_" $false
 } finally {
     if (Test-Path $ps) { Remove-Item $ps -Recurse }
     Remove-Item $dir -Recurse

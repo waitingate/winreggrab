@@ -4,7 +4,7 @@ Searches the whole Windows registry and lists all matches, so you don't have
 to press F3 for each one like in Regedit. It can save them to a .reg file.
 Double-click that file to put the values back.
 
-Period: 2026-12-26 .. 2026-12-29
+Period: 2026-12-26 .. 2026-12-31
 
 
 ## Files
@@ -88,6 +88,9 @@ use -o for that.
 
 ## History
 
+2026-12-31  2.3.0: finds text behind a second link and the names of keys it
+            can't read. With -e, * or ? a text in binary data no longer
+            counts letter by letter. Fixes for -x, -o and HKCR.
 2026-12-29  2.2.1: finds UTF-8 text in binary data. -o only takes .reg and
             .txt. Fixes for keys that change during the search.
 2026-12-29  2.2.0: shows matches during the search. Not released.
