@@ -224,21 +224,30 @@ try {
     Test-That 'only showing them is no error' ($LASTEXITCODE -eq 0)
     Remove-Item "$ps\compare" -Recurse
 
-    # search a key while another thread changes it
+    # search a key while another thread changes it. The changes have to be in front of what it looks
+    # for: subkeys stay in the order of their names, but a value that is written again goes to the end
     $busy = New-Item "$ps\busy" -Force
     $busy.Close()
     $busy = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\winreggrab_test\busy', $true)
-    foreach ($i in 1..300) { $busy.SetValue("come$i", 1); $busy.SetValue("stay_zq8_$i", 1) }
+    foreach ($i in 1..300) {
+        $busy.SetValue("come$i", 1)
+        foreach ($n in "come$i", "stay_zq8_$i") { $busy.CreateSubKey($n).Close() }
+    }
     $flag = [hashtable]::Synchronized(@{ stop = $false })
     $changer = [PowerShell]::Create().AddScript({
         param($k, $flag)
-        while (-not $flag.stop) { foreach ($i in 1..300) { $k.DeleteValue("come$i"); $k.SetValue("come$i", 1) } }
+        while (-not $flag.stop) {
+            foreach ($i in 1..300) {
+                $k.DeleteValue("come$i"); $k.SetValue("come$i", 1)
+                $k.DeleteSubKey("come$i"); $k.CreateSubKey("come$i").Close()
+            }
+        }
     }).AddArgument($busy).AddArgument($flag)
     $job = $changer.BeginInvoke()
     $missed = 0; $twice = 0
-    foreach ($i in 1..60) { if (@(& $exe stay_zq8 "$key\busy" -v 2>$null).Count -ne 301) { $missed++ } }
+    foreach ($i in 1..60) { if (@(& $exe stay_zq8 "$key\busy" -k 2>$null).Count -ne 300) { $missed++ } }
     foreach ($i in 1..20) {
-        $lines = @(& $exe come "$key\busy" -v 2>$null)
+        $lines = @(& $exe come "$key\busy" 2>$null)
         if (@($lines | Sort-Object -Unique).Count -ne $lines.Count) { $twice++ }
     }
     $flag.stop = $true
@@ -246,9 +255,9 @@ try {
     $changer.Dispose()
     $busy.Close()
     Test-That 'finds everything in a key that is changing' ($missed -eq 0)
-    if ($missed) { "      $missed of 60 searches missed a value" }
+    if ($missed) { "      $missed of 60 searches missed a key" }
     Test-That 'lists nothing twice in a key that is changing' ($twice -eq 0)
-    if ($twice) { "      $twice of 20 searches listed a value twice" }
+    if ($twice) { "      $twice of 20 searches listed something twice" }
     Remove-Item "$ps\busy" -Recurse
 
     # RegCreateKeyEx allows 255 letters, NtCreateKey 256
