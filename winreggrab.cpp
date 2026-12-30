@@ -91,11 +91,14 @@ bool isInside(const wstring& path, const wstring& top) {
            (path.size() == top.size() || path[top.size()] == L'\\');
 }
 
-wstring hex(Number n) {
-    wchar_t buf[24];
-    swprintf(buf, 24, L"0x%llx", n);
+template <class... Args>
+wstring format(const wchar_t* pattern, Args... args) {
+    wchar_t buf[64];
+    swprintf(buf, 64, pattern, args...);
     return buf;
 }
+
+wstring hex(Number n) { return format(L"0x%llx", n); }
 
 wstring count(size_t n, const wchar_t* what) {
     return to_wstring(n) + L" " + what + (n == 1 ? L"" : L"s");
@@ -238,6 +241,7 @@ struct Node {
     bool inLink = false; // reached through a link
 
     wstring fullPath() const { return joinPath(root->longName, path); }
+    LSTATUS open(RegKey& key) const { return key.open(root->handle, path); }
 };
 
 // Takes HKCU\Software, HKCU:\Software and Computer\HKEY_CURRENT_USER\Software.
@@ -261,56 +265,40 @@ bool parseKey(wstring key, Node& node) {
 }
 
 // Subkeys and values are read by index. If another program adds or deletes one, the indexes shift
-// and an entry can be skipped or read twice. So a changed key is read again, new names only.
-class Rereader {
-public:
-    explicit Rereader(HKEY key) : key_(key) {}
-
-    // True if the key changed during this round. At most 5 rounds.
-    bool again() {
-        if (seen_.empty()) return false;
-        const Number began = began_;
-        began_ = now();
-        FILETIME written = {};
-        RegQueryInfoKeyW(key_, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+// and an entry can be skipped or read twice. So a changed key is read again, at most 5 rounds, and
+// use() is called for new names only. read(index) puts the name of an entry into name.
+template <class Read, class Use>
+LSTATUS forEachName(HKEY key, const wstring& name, Read read, Use use) {
+    std::unordered_set<wstring> seen;
+    for (int round = 0; round < 5; ++round) {
+        FILETIME began, written = {};
+        GetSystemTimeAsFileTime(&began);
+        LSTATUS e;
+        for (DWORD i = 0; !(e = read(i)); ++i)
+            if (seen.insert(name).second) use();
+        if (e != ERROR_NO_MORE_ITEMS) return e;
+        if (seen.empty()) break;
+        RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                          nullptr, nullptr, &written);
-        return number(written) >= began && ++rounds_ < 5;
+        if (CompareFileTime(&written, &began) < 0) break;
     }
-
-    bool isNew(const wstring& name) { return seen_.insert(name).second; }
-
-private:
-    static Number number(const FILETIME& t) {
-        return static_cast<Number>(t.dwHighDateTime) << 32 | t.dwLowDateTime;
-    }
-    static Number now() {
-        FILETIME t;
-        GetSystemTimeAsFileTime(&t);
-        return number(t);
-    }
-
-    const HKEY key_;
-    Number began_ = now();
-    std::unordered_set<wstring> seen_;
-    int rounds_ = 0;
-};
+    return ERROR_SUCCESS;
+}
 
 // Those it could read, if there is an error.
 std::vector<wstring> subkeyNames(HKEY key, LSTATUS* error = nullptr) {
-    Rereader reader(key);
     std::vector<wstring> names;
-    LSTATUS e;
-    do {
-        wchar_t name[257]; // the documented limit is 255, NtCreateKey allows 256
-        for (DWORD i = 0, length;; ++i) {
-            length = 257;
-            e = RegEnumKeyExW(key, i, name, &length, nullptr, nullptr, nullptr, nullptr);
-            if (e) break;
-            wstring found(name, length);
-            if (reader.isNew(found)) names.push_back(std::move(found));
-        }
-    } while (e == ERROR_NO_MORE_ITEMS && reader.again());
-    if (error) *error = e == ERROR_NO_MORE_ITEMS ? ERROR_SUCCESS : e;
+    wstring name;
+    const auto read = [&](DWORD index) {
+        wchar_t buf[257]; // the documented limit is 255, NtCreateKey allows 256
+        DWORD length = 257;
+        const LSTATUS e =
+            RegEnumKeyExW(key, index, buf, &length, nullptr, nullptr, nullptr, nullptr);
+        if (!e) name.assign(buf, length);
+        return e;
+    };
+    const LSTATUS e = forEachName(key, name, read, [&] { names.push_back(name); });
+    if (error) *error = e;
     return names;
 }
 
@@ -338,9 +326,7 @@ wstring currentControlSet() {
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Select", L"Current", RRF_RT_REG_DWORD, nullptr,
                      &number, &size))
         return L"";
-    wchar_t buf[32];
-    swprintf(buf, 32, L"CONTROLSET%03lu", number);
-    return buf;
+    return format(L"CONTROLSET%03lu", number);
 }
 
 // S-1-5-...
@@ -385,6 +371,8 @@ public:
     }
 
 private:
+    using Renames = std::vector<std::pair<wstring, wstring>>;
+
     wstring oneName(wstring path) const {
         for (const auto& [from, to] : renames_)
             if (isInside(path, from)) path = to + path.substr(from.size());
@@ -392,10 +380,10 @@ private:
     }
 
     // In this order: a later one can apply to the result of an earlier one.
-    std::vector<std::pair<wstring, wstring>> makeRenames() const {
+    Renames makeRenames() const {
         const wstring system = L"HKEY_LOCAL_MACHINE\\SYSTEM\\";
         const wstring profiles = system + L"CURRENTCONTROLSET\\HARDWARE PROFILES\\";
-        std::vector<std::pair<wstring, wstring>> renames = {{L"HKEY_CURRENT_USER", user_}};
+        Renames renames = {{L"HKEY_CURRENT_USER", user_}};
         const wstring classes = L"_CLASSES"; // every signed-in user has such a key
         for (const wstring& name : subkeyNames(HKEY_USERS)) {
             const wstring key = L"HKEY_USERS\\" + upper(name);
@@ -418,8 +406,14 @@ private:
     std::vector<wstring> keys_;
     const wstring user_ = L"HKEY_USERS\\" + upper(currentUserSid()); // what HKCU points to
     // Made once, contains() runs for every key. After user_, which it uses.
-    const std::vector<std::pair<wstring, wstring>> renames_ = makeRenames();
+    const Renames renames_ = makeRenames();
 };
+
+wstring utf16Text(const BYTE* data, size_t size) {
+    wstring s(size / 2, L'\0');
+    if (!s.empty()) memcpy(&s[0], data, s.size() * 2);
+    return s;
+}
 
 struct Value {
     wstring name;
@@ -438,11 +432,7 @@ struct Value {
             n = n << 8 | data[type == REG_DWORD_BIG_ENDIAN ? i : size - 1 - i];
         return n;
     }
-    wstring text() const {
-        wstring s(size / 2, L'\0');
-        if (!s.empty()) memcpy(&s[0], data, s.size() * 2);
-        return s;
-    }
+    wstring text() const { return utf16Text(data, size); }
 };
 
 // ---- matching ----
@@ -491,14 +481,14 @@ struct Options {
 class Matcher {
 public:
     explicit Matcher(const Options& o)
-        : o_(o), all_(!o.keyNames && !o.valueNames && !o.data), needle_(fold(o.text)),
+        : o_(o), needle_(fold(o.text)),
           pattern_(!o.exact && o.text.find_first_of(L"*?") != wstring::npos),
           contains_(!o.exact && !pattern_), isPath_(o.text.find(L'\\') != wstring::npos),
           isNumber_(!pattern_ && parseNumber(o.text, number_)),
           isAscii_(std::all_of(o.text.begin(), o.text.end(), [](wchar_t c) { return c < 128; })) {}
 
     bool key(const Node& node) const {
-        if (!all_ && !o_.keyNames) return false;
+        if (!o_.keyNames) return false;
         const wstring path = fold(node.fullPath());
         if (!isPath_) return test(path.substr(path.rfind(L'\\') + 1));
         if (test(path)) return true;
@@ -510,8 +500,8 @@ public:
     }
 
     bool value(const Value& v) const {
-        if ((all_ || o_.valueNames) && test(fold(v.name))) return true;
-        if (!all_ && !o_.data) return false;
+        if (o_.valueNames && test(fold(v.name))) return true;
+        if (!o_.data) return false;
         if (v.isNumber()) return number(v.number());
         if (v.isText()) return anyPart(v.text());
         return !o_.skipBinary && bytes(v.data, v.size);
@@ -548,10 +538,8 @@ private:
 
     // Text in binary data: UTF-16 at an even or odd offset, Latin-1 or UTF-8.
     bool bytes(const BYTE* data, size_t size) const {
-        for (size_t start = 0; start < 2 && start < size; ++start) {
-            const Value part = {L"", REG_BINARY, data + start, size - start};
-            if (anyPart(part.text())) return true;
-        }
+        for (size_t start = 0; start < 2 && start < size; ++start)
+            if (anyPart(utf16Text(data + start, size - start))) return true;
         if (anyPart(wstring(data, data + size))) return true;
         if (isAscii_) return false; // same bytes in UTF-8
         const int bytes = static_cast<int>(size);
@@ -563,7 +551,6 @@ private:
 
     const Options& o_;
     Number number_ = 0;
-    bool all_;
     wstring needle_;
     bool pattern_, contains_, isPath_, isNumber_, isAscii_;
 };
@@ -594,20 +581,14 @@ wstring hexBytes(const Value& v) {
 }
 
 wstring regData(const Value& v) {
-    wchar_t buf[24];
     if (v.type == REG_SZ && v.size && v.size % 2 == 0) {
         wstring s = v.text();
         const bool ended = s.back() == L'\0';
         s.pop_back();
         if (ended && !hasControl(s)) return quoted(s);
     }
-    if (v.type == REG_DWORD && v.isNumber()) {
-        swprintf(buf, 24, L"dword:%08llx", v.number());
-        return buf;
-    }
-    if (v.type == REG_BINARY) return L"hex:" + hexBytes(v);
-    swprintf(buf, 24, L"hex(%lx):", v.type);
-    return buf + hexBytes(v);
+    if (v.type == REG_DWORD && v.isNumber()) return format(L"dword:%08llx", v.number());
+    return (v.type == REG_BINARY ? L"hex:" : format(L"hex(%lx):", v.type)) + hexBytes(v);
 }
 
 // ---- search ----
@@ -617,7 +598,7 @@ struct Search {
     Excluded excluded;
     bool followLinks;
     bool wantReg;
-    bool cutLong;
+    bool cutLong; // long data in the list
 };
 
 struct Result {
@@ -627,17 +608,21 @@ struct Result {
     std::vector<wstring> unreadable;
 };
 
-wstring listLine(const Value& v, const Search& search) {
+// The part of a long text around the match.
+wstring shortened(const wstring& s, const Matcher& matcher) {
     const size_t kMax = 100, kBefore = 30;
+    if (s.size() <= kMax) return s;
+    const size_t at = matcher.find(s), last = s.size() - kMax;
+    const size_t from = at == wstring::npos || at < kMax / 2 ? 0 : std::min(at - kBefore, last);
+    return (from ? L"..." : L"") + s.substr(from, kMax) + (from < last ? L"..." : L"");
+}
+
+wstring listLine(const Value& v, const Search& search) {
     wstring s;
     if (v.isText()) {
         s = v.text();
         while (!s.empty() && s.back() == L'\0') s.pop_back();
-        if (search.cutLong && s.size() > kMax) {
-            const size_t at = search.matcher.find(s), last = s.size() - kMax;
-            const size_t from = at == wstring::npos || at < kMax / 2 ? 0 : std::min(at - kBefore, last);
-            s = (from ? L"..." : L"") + s.substr(from, kMax) + (from < last ? L"..." : L"");
-        }
+        if (search.cutLong) s = shortened(s, search.matcher);
     } else if (v.isNumber()) {
         s = hex(v.number()) + L" (" + to_wstring(v.number()) + L")";
     } else {
@@ -655,7 +640,7 @@ public:
 
     void scan(const Node& node, bool deep, Result& out) {
         RegKey key;
-        if (key.open(node.root->handle, node.path))
+        if (node.open(key))
             out.unreadable.push_back(node.fullPath());
         else
             scan(node, key.get(), deep, out);
@@ -665,8 +650,11 @@ public:
     // exception: it is searched, its target is not. In one key links are followed, once.
     template <class Visit>
     void forEachChild(const Node& node, HKEY key, Result& out, Visit visit) {
+        LSTATUS error;
+        const std::vector<wstring> names = subkeyNames(key, &error);
+        if (error) out.unreadable.push_back(node.fullPath());
         const bool isSystem = upper(node.fullPath()) == L"HKEY_LOCAL_MACHINE\\SYSTEM";
-        for (const wstring& name : childNames(node, key, out)) {
+        for (const wstring& name : names) {
             if (stop_ && *stop_) return;
             const wstring upperName = isSystem ? upper(name) : L"";
             if (isSystem && upperName == controlSet_) continue;
@@ -710,22 +698,18 @@ private:
         wstring reg, list;
         size_t found = 0, bad = 0;
         Value v;
-        LSTATUS e;
-        Rereader reader(key);
-        do {
-            for (DWORD i = 0; !(e = readValue(key, i, v)); ++i) {
-                if (!reader.isNew(v.name)) continue;
-                if (!node.whole && !search_.matcher.value(v)) continue;
-                ++found;
-                list += listLine(v, search_);
-                if (badPath || hasControl(v.name))
-                    ++bad;
-                else if (search_.wantReg)
-                    reg += (v.name.empty() ? L"@" : quoted(v.name)) + L"=" + regData(v) + L"\r\n";
-            }
-        } while (e == ERROR_NO_MORE_ITEMS && reader.again());
+        const auto read = [&](DWORD index) { return readValue(key, index, v); };
+        const LSTATUS e = forEachName(key, v.name, read, [&] {
+            if (!node.whole && !search_.matcher.value(v)) return;
+            ++found;
+            list += listLine(v, search_);
+            if (badPath || hasControl(v.name))
+                ++bad;
+            else if (search_.wantReg)
+                reg += (v.name.empty() ? L"@" : quoted(v.name)) + L"=" + regData(v) + L"\r\n";
+        });
         const wstring path = node.fullPath();
-        if (e != ERROR_NO_MORE_ITEMS) out.unreadable.push_back(path);
+        if (e) out.unreadable.push_back(path);
         if (!found && !node.whole) return;
         ++out.keys;
         out.values += found;
@@ -752,13 +736,6 @@ private:
             }
             return e;
         }
-    }
-
-    static std::vector<wstring> childNames(const Node& node, HKEY key, Result& out) {
-        LSTATUS e;
-        std::vector<wstring> names = subkeyNames(key, &e);
-        if (e) out.unreadable.push_back(node.fullPath());
-        return names;
     }
 
     const Search& search_;
@@ -797,13 +774,41 @@ struct Workers {
     }
 };
 
+// The percentage, on the console only.
+class Progress {
+public:
+    ~Progress() { clear(); }
+
+    void show(size_t percent) {
+        if (!enabled_) return;
+        print(L"\r" + to_wstring(percent) + L"%");
+        visible_ = true;
+    }
+
+    // Makes room for a part of the list.
+    void beforeList() {
+        clear();
+        // more prints to the same console
+        if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE) enabled_ = false;
+    }
+
+private:
+    void clear() {
+        if (visible_) print(L"\r    \r");
+        visible_ = false;
+    }
+
+    bool enabled_ = isConsole(STD_ERROR_HANDLE);
+    bool visible_ = false;
+};
+
 // Calls show(result) on this thread, in task order. Stops and returns false if show returns false.
 template <class Show>
 bool runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
     const unsigned threadCount = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
     std::atomic<size_t> next{0}, done{0};
     std::vector<std::atomic<bool>> ready(tasks.size());
-    Workers workers; // declared last, so the threads end first
+    Workers workers; // declared after what the threads use, so they end first
     for (unsigned t = 0; t < threadCount; ++t)
         workers.threads.emplace_back([&] {
             try {
@@ -817,33 +822,18 @@ bool runTasks(std::vector<Task>& tasks, const Search& search, Show show) {
             }
         });
 
-    bool showPercent = isConsole(STD_ERROR_HANDLE);
-    const bool piped = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE;
-    bool percent = false; // currently shown
-    const auto clearPercent = [&] {
-        if (percent) print(L"\r    \r");
-        percent = false;
-    };
+    Progress progress;
     size_t shown = 0;
     for (int ms = 0;; ms += 10) {
         for (; shown < tasks.size() && ready[shown]; ++shown) {
-            if (!tasks[shown].result.list.empty()) {
-                clearPercent();
-                // more prints to the same console
-                if (piped) showPercent = false;
-            }
+            if (!tasks[shown].result.list.empty()) progress.beforeList();
             if (!show(std::move(tasks[shown].result))) return false;
         }
-        if (shown == tasks.size() || workers.stop) break; // out of memory
-        if (showPercent && ms >= 1000 && ms % 200 == 0) {
-            print(L"\r" + to_wstring(done * 100 / tasks.size()) + L"%");
-            percent = true;
-        }
+        if (shown == tasks.size()) return true;
+        if (workers.stop) throw std::bad_alloc();
+        if (ms >= 1000 && ms % 200 == 0) progress.show(done * 100 / tasks.size());
         Sleep(10);
     }
-    clearPercent();
-    if (shown < tasks.size()) throw std::bad_alloc();
-    return true;
 }
 
 // ---- files ----
@@ -854,10 +844,8 @@ wstring defaultName(const wstring& text) {
         if (c < 32 || wcschr(L"\\/:*?\"<>|", c)) c = L'_';
     SYSTEMTIME t;
     GetLocalTime(&t);
-    wchar_t buf[40];
-    swprintf(buf, 40, L"_%04d-%02d-%02d_%02d%02d%02d.reg", t.wYear, t.wMonth, t.wDay, t.wHour,
-             t.wMinute, t.wSecond);
-    return name + buf;
+    return name + format(L"_%04d-%02d-%02d_%02d%02d%02d.reg", t.wYear, t.wMonth, t.wDay, t.wHour,
+                         t.wMinute, t.wSecond);
 }
 
 wstring programFolder() {
@@ -954,114 +942,25 @@ private:
     bool deletes_ = false;
 };
 
-// ---- command line ----
+// Empty if not wanted.
+struct FileNames {
+    wstring reg, list;
+};
 
-// Takes the word after the text.
-void setKey(Options& o, const wstring& word) {
-    Node ignored;
-    if (!parseKey(word, ignored))
-        throw Error{L"\"" + word + L"\" is not a registry key. If it belongs to the " +
-                    (o.key.empty() ? L"text" : L"key") + L", use quotes: winreggrab \"" + o.text +
-                    (o.key.empty() ? L" " : L"\" \"" + o.key + L" ") + word + L"\""};
-    if (!o.key.empty()) throw Error{L"It can only search one key at a time."};
-    o.key = word;
-}
-
-Options parseArguments(const std::vector<wstring>& args) {
-    Options o;
-    bool haveText = false, onlyWords = false;
-    for (size_t i = 0; i < args.size(); ++i) {
-        const wstring& a = args[i];
-        if (!onlyWords && a == L"--") {
-            onlyWords = true;
-        } else if (!onlyWords && (a == L"--help" || a == L"/?")) {
-            o.help = true;
-        } else if (!onlyWords && a == L"--version") {
-            o.version = true;
-        } else if (onlyWords || a.size() < 2 || a[0] != L'-') {
-            if (haveText)
-                setKey(o, a);
-            else
-                o.text = a;
-            haveText = true;
-        } else {
-            for (size_t n = 1; n < a.size(); ++n) switch (a[n]) {
-                case L'k': o.keyNames = true; break;
-                case L'v': o.valueNames = true; break;
-                case L'd': o.data = true; break;
-                case L'e': o.exact = true; break;
-                case L'c': o.matchCase = true; break;
-                case L't': o.skipBinary = true; break;
-                case L's': o.save = true; break;
-                case L'u': o.unreadable = true; break;
-                case L'a': o.protectedKeys = true; break;
-                case L'h': o.help = true; break;
-                case L'x':
-                case L'o':
-                    if (n + 1 < a.size() || i + 1 == args.size() || args[i + 1].empty())
-                        throw Error{wstring(L"-") + a[n] +
-                                    (a[n] == L'x' ? L" needs a key after it." : L" needs a file name after it.")};
-                    ++i;
-                    if (a[n] == L'o' && !o.file.empty())
-                        throw Error{L"Only one -o file is possible."};
-                    if (a[n] == L'x')
-                        o.skip.push_back(args[i]);
-                    else
-                        o.file = args[i];
-                    n = a.size();
-                    break;
-                default: throw Error{L"There is no option " + a + L". winreggrab -h shows them all."};
-            }
-        }
-    }
-    return o;
-}
-
-std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
-    // HKLM and HKU hold everything, the others are views
-    if (o.key.empty()) return {Node{&kRoots[0], L""}, Node{&kRoots[1], L""}};
-
-    Node node;
-    RegKey key;
-    parseKey(o.key, node);
-    if (const LSTATUS e = key.open(node.root->handle, node.path))
-        throw Error{L"Can't open " + o.key +
-                    (e == ERROR_FILE_NOT_FOUND ? L". Is it spelled right?"
-                                               : L" (error " + to_wstring(e) + L").")};
-    node.path = storedPath(node.root->handle, node.path); // -c compares it
-
-    // Inside a matching key everything matches.
-    Node parent = node;
-    for (size_t end = 0; end < node.path.size() && !node.whole; ++end) {
-        end = std::min(node.path.find(L'\\', end), node.path.size());
-        parent.path = node.path.substr(0, end);
-        node.whole = matcher.key(parent);
-    }
-
-    // 32-bit programs have their own copy of HKLM\SOFTWARE.
-    const wstring top = L"SOFTWARE\\", twin = L"SOFTWARE\\WOW6432Node\\";
-    if (node.root->handle == HKEY_LOCAL_MACHINE && upper(node.path).find(top) == 0 &&
-        !isInside(upper(node.path), L"SOFTWARE\\WOW6432NODE")) {
-        const wstring other = twin + node.path.substr(top.size());
-        if (!key.open(HKEY_LOCAL_MACHINE, other, REG_OPTION_OPEN_LINK) && !key.isLink())
-            print(L"32-bit programs have their own copy, not searched now: HKLM\\" + other + L"\n");
-    }
-    return {node};
-}
-
-// Adds the keys after -x.
-void addSkipped(const Options& o, const Node& start, Excluded& excluded) {
-    for (const wstring& skip : o.skip) {
-        Node node;
-        RegKey key;
-        if (!parseKey(skip, node) ||
-            key.open(node.root->handle, node.path) == ERROR_FILE_NOT_FOUND)
-            throw Error{L"Can't skip " + skip + L", there is no such key."};
-        // HKCR mixes HKLM and HKCU, so their names don't say what to skip
-        if (start.root->handle == HKEY_CLASSES_ROOT && node.root->handle != HKEY_CLASSES_ROOT)
-            throw Error{L"When you search in HKCR, the key after -x has to be in HKCR too."};
-        excluded.add(node);
-    }
+FileNames chooseFiles(const Options& o, bool asking) {
+    // the current folder can be System32 after a double-click
+    if (asking) return {joinPath(programFolder(), defaultName(o.text)), L""};
+    FileNames files;
+    if (o.save) files.reg = defaultName(o.text);
+    if (o.file.empty()) return files;
+    const wstring ending = o.file.size() > 4 ? upper(o.file.substr(o.file.size() - 4)) : L"";
+    if (ending == L".REG")
+        files.reg = o.file;
+    else if (ending == L".TXT")
+        files.list = o.file;
+    else
+        throw Error{L"The file name after -o must end in .reg or .txt."};
+    return files;
 }
 
 void printTotal(Result& total, bool listUnreadable) {
@@ -1076,80 +975,220 @@ void printTotal(Result& total, bool listUnreadable) {
     for (const wstring& path : total.unreadable) print(L"    " + printable(path) + L"\n");
 }
 
-// asking: started by double-click. Asks before saving, and saves next to the program because the
-// current folder can be System32.
-ExitCode run(const Options& o, bool asking) {
-    if (o.text.empty()) throw Error{L"No text to search for."};
-    const wstring ending = o.file.size() > 4 ? upper(o.file.substr(o.file.size() - 4)) : L"";
-    const bool isList = ending == L".TXT";
-    if (!o.file.empty() && !isList && ending != L".REG")
-        throw Error{L"The file name after -o must end in .reg or .txt."};
-    if (o.protectedKeys) enableBackupRight();
-
-    const bool wantReg = asking || o.save || (!o.file.empty() && !isList);
-    Search search = {Matcher(o), Excluded(), !o.key.empty(), wantReg,
-                     !isList && isConsole(STD_OUTPUT_HANDLE)};
-    const std::vector<Node> starts = findStarts(o, search.matcher);
-    addSkipped(o, starts[0], search.excluded);
-
-    // Created first: a bad path fails now, not after the search.
-    OutputFile reg(false), list(true);
-    if (asking) {
+// Shows and saves the results as they come, and adds them up.
+class Report {
+public:
+    // Made before the search: a bad path fails now, not after it.
+    Report(const FileNames& files, bool asking, bool listUnreadable)
+        : wantReg_(!files.reg.empty()), wantList_(!files.list.empty()), asking_(asking),
+          listUnreadable_(listUnreadable) {
         try {
-            reg.create(joinPath(programFolder(), defaultName(o.text)));
+            if (wantReg_) reg_.create(files.reg);
         } catch (const Error& e) {
+            if (!asking_) throw;
             print(e.text + L"\nIt will search, but you can't save the result.\n");
         }
-    } else if (wantReg) {
-        reg.create(o.file.empty() || isList ? defaultName(o.text) : o.file);
+        if (wantList_) list_.create(files.list);
     }
-    if (isList) list.create(o.file);
+
+    // Returns false if nobody needs the rest.
+    bool add(const Result& r) {
+        try {
+            reg_.write(r.reg);
+        } catch (const Error& e) {
+            if (!asking_) throw;
+            print(e.text + L"\nNothing is saved, but here are the matches.\n");
+        }
+        list_.write(r.list);
+        const bool shown = print(r.list, STD_OUTPUT_HANDLE);
+        const DWORD output = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE));
+        if (!shown && output == FILE_TYPE_DISK)
+            throw Error{L"Can't write the list. Is the disk full?"};
+        savable_ = savable_ || !r.reg.empty();
+        total_.values += r.values;
+        total_.keys += r.keys;
+        total_.unsavable += r.unsavable;
+        total_.unreadable.insert(total_.unreadable.end(), r.unreadable.begin(), r.unreadable.end());
+        // The pipe was closed, by q in more for example. Only continue for a file or -u.
+        return shown || output != FILE_TYPE_PIPE || wantReg_ || wantList_ || listUnreadable_;
+    }
+
+    ExitCode finish() {
+        printTotal(total_, listUnreadable_);
+        if (!total_.keys) return kNothing;
+
+        if (list_.isOpen()) list_.keep();
+        bool save = wantReg_;
+        if (asking_)
+            save = reg_.isOpen() && savable_ &&
+                   upper(ask(L"Save? (y/N) ").substr(0, 1)) == L"Y";
+        if (save && savable_) reg_.keep();
+        if (save && total_.unsavable)
+            throw Error{count(total_.unsavable, L"value") +
+                        L" not saved, a .reg file can't hold the name."};
+        if (!wantReg_ && !wantList_) print(L"To save this, run it again with -s.\n");
+        return kFound;
+    }
+
+private:
+    const bool wantReg_, wantList_, asking_, listUnreadable_;
+    OutputFile reg_{false}, list_{true};
+    Result total_; // without the texts
+    bool savable_ = false;
+};
+
+// ---- command line ----
+
+// Takes the word after the text.
+void setKey(Options& o, const wstring& word) {
+    Node ignored;
+    if (!parseKey(word, ignored))
+        throw Error{L"\"" + word + L"\" is not a registry key. If it belongs to the " +
+                    (o.key.empty() ? L"text" : L"key") + L", use quotes: winreggrab \"" + o.text +
+                    (o.key.empty() ? L" " : L"\" \"" + o.key + L" ") + word + L"\""};
+    if (!o.key.empty()) throw Error{L"It can only search one key at a time."};
+    o.key = word;
+}
+
+// Takes a word like -kd. -x and -o need the argument after it, so they come last in the word.
+void setOptions(Options& o, const std::vector<wstring>& args, size_t& i) {
+    const wstring& word = args[i];
+    for (size_t n = 1; n < word.size(); ++n) {
+        const auto next = [&](const wchar_t* ifMissing) {
+            if (n + 1 < word.size() || i + 1 == args.size() || args[i + 1].empty())
+                throw Error{ifMissing};
+            return args[++i];
+        };
+        switch (word[n]) {
+            case L'k': o.keyNames = true; break;
+            case L'v': o.valueNames = true; break;
+            case L'd': o.data = true; break;
+            case L'e': o.exact = true; break;
+            case L'c': o.matchCase = true; break;
+            case L't': o.skipBinary = true; break;
+            case L's': o.save = true; break;
+            case L'u': o.unreadable = true; break;
+            case L'a': o.protectedKeys = true; break;
+            case L'h': o.help = true; break;
+            case L'x': o.skip.push_back(next(L"-x needs a key after it.")); break;
+            case L'o': {
+                const wstring file = next(L"-o needs a file name after it.");
+                if (!o.file.empty()) throw Error{L"Only one -o file is possible."};
+                o.file = file;
+                break;
+            }
+            default:
+                throw Error{L"There is no option " + word + L". winreggrab -h shows them all."};
+        }
+    }
+}
+
+Options parseArguments(const std::vector<wstring>& args) {
+    Options o;
+    bool haveText = false, onlyWords = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const wstring& a = args[i];
+        if (onlyWords || a.size() < 2 || (a[0] != L'-' && a != L"/?")) {
+            if (haveText)
+                setKey(o, a);
+            else
+                o.text = a;
+            haveText = true;
+        } else if (a == L"--") {
+            onlyWords = true;
+        } else if (a == L"--help" || a == L"/?") {
+            o.help = true;
+        } else if (a == L"--version") {
+            o.version = true;
+        } else {
+            setOptions(o, args, i);
+        }
+    }
+    if (!o.keyNames && !o.valueNames && !o.data) o.keyNames = o.valueNames = o.data = true;
+    return o;
+}
+
+// Does the key match, or one above it? Inside a matching key everything matches.
+bool isInMatch(const Node& node, const Matcher& matcher) {
+    Node parent = node;
+    for (size_t end = 0; end < node.path.size(); ++end) {
+        end = std::min(node.path.find(L'\\', end), node.path.size());
+        parent.path = node.path.substr(0, end);
+        if (matcher.key(parent)) return true;
+    }
+    return false;
+}
+
+// 32-bit programs have their own copy of HKLM\SOFTWARE.
+void mention32BitCopy(const Node& node) {
+    const wstring top = L"SOFTWARE\\", twin = L"SOFTWARE\\WOW6432Node\\";
+    const wstring path = upper(node.path);
+    if (node.root->handle != HKEY_LOCAL_MACHINE || path.find(top) != 0 ||
+        isInside(path, L"SOFTWARE\\WOW6432NODE"))
+        return;
+    const wstring copy = twin + node.path.substr(top.size());
+    RegKey key;
+    if (!key.open(HKEY_LOCAL_MACHINE, copy, REG_OPTION_OPEN_LINK) && !key.isLink())
+        print(L"32-bit programs have their own copy, not searched now: HKLM\\" + copy + L"\n");
+}
+
+std::vector<Node> findStarts(const Options& o, const Matcher& matcher) {
+    // HKLM and HKU hold everything, the others are views
+    if (o.key.empty()) return {Node{&kRoots[0], L""}, Node{&kRoots[1], L""}};
+
+    Node node;
+    RegKey key;
+    parseKey(o.key, node);
+    if (const LSTATUS e = node.open(key))
+        throw Error{L"Can't open " + o.key +
+                    (e == ERROR_FILE_NOT_FOUND ? L". Is it spelled right?"
+                                               : L" (error " + to_wstring(e) + L").")};
+    node.path = storedPath(node.root->handle, node.path); // -c compares it
+    node.whole = isInMatch(node, matcher);
+    mention32BitCopy(node);
+    return {node};
+}
+
+// The keys after -x.
+Excluded skippedKeys(const Options& o, const Node& start) {
+    Excluded excluded;
+    for (const wstring& skip : o.skip) {
+        Node node;
+        RegKey key;
+        if (!parseKey(skip, node) || node.open(key) == ERROR_FILE_NOT_FOUND)
+            throw Error{L"Can't skip " + skip + L", there is no such key."};
+        // HKCR mixes HKLM and HKCU, so their names don't say what to skip
+        if (start.root->handle == HKEY_CLASSES_ROOT && node.root->handle != HKEY_CLASSES_ROOT)
+            throw Error{L"When you search in HKCR, the key after -x has to be in HKCR too."};
+        excluded.add(node);
+    }
+    return excluded;
+}
+
+// asking: started by double-click. Asks before saving.
+ExitCode run(const Options& o, bool asking) {
+    if (o.text.empty()) throw Error{L"No text to search for."};
+    const FileNames files = chooseFiles(o, asking);
+    if (o.protectedKeys) enableBackupRight();
+
+    const bool oneKey = !o.key.empty();
+    const Matcher matcher(o);
+    const std::vector<Node> starts = findStarts(o, matcher);
+    const Search search = {matcher, skippedKeys(o, starts[0]), oneKey, !files.reg.empty(),
+                           files.list.empty() && isConsole(STD_OUTPUT_HANDLE)};
+    Report report(files, asking, o.unreadable);
 
     print(L"Searching...\n");
     std::vector<Task> tasks;
     Scanner planner(search);
     for (const Node& node : starts) {
         RegKey key;
-        if (!search.excluded.contains(node) && !key.open(node.root->handle, node.path))
-            plan(planner, node, key.get(), o.key.empty() ? 3 : 2, tasks);
+        if (!search.excluded.contains(node) && !node.open(key))
+            plan(planner, node, key.get(), oneKey ? 2 : 3, tasks);
     }
-
-    Result total; // without the texts
-    bool savable = false;
-    const auto show = [&](const Result r) { // by value, frees it after each call
-        try {
-            reg.write(r.reg);
-        } catch (const Error& e) {
-            if (!asking) throw;
-            print(e.text + L"\nNothing is saved, but here are the matches.\n");
-        }
-        list.write(r.list);
-        const bool shown = print(r.list, STD_OUTPUT_HANDLE);
-        const DWORD output = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE));
-        if (!shown && output == FILE_TYPE_DISK)
-            throw Error{L"Can't write the list. Is the disk full?"};
-        savable = savable || !r.reg.empty();
-        total.values += r.values;
-        total.keys += r.keys;
-        total.unsavable += r.unsavable;
-        total.unreadable.insert(total.unreadable.end(), r.unreadable.begin(), r.unreadable.end());
-        // The pipe was closed, by q in more for example. Only continue for a file or -u.
-        return shown || output != FILE_TYPE_PIPE || wantReg || isList || o.unreadable;
-    };
-    if (!tasks.empty() && !runTasks(tasks, search, show)) return kFound;
-
-    printTotal(total, o.unreadable);
-    if (!total.keys) return kNothing;
-
-    if (list.isOpen()) list.keep();
-    bool save = wantReg;
-    if (asking)
-        save = reg.isOpen() && savable && upper(ask(L"Save? (y/N) ").substr(0, 1)) == L"Y";
-    if (save && savable) reg.keep();
-    if (save && total.unsavable)
-        throw Error{count(total.unsavable, L"value") + L" not saved, a .reg file can't hold the name."};
-    if (!wantReg && !isList) print(L"To save this, run it again with -s.\n");
-    return kFound;
+    // by value, frees it after each call
+    const auto show = [&](const Result r) { return report.add(r); };
+    return runTasks(tasks, search, show) ? report.finish() : kFound;
 }
 
 } // namespace
