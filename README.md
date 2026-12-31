@@ -4,6 +4,8 @@ Searches the whole Windows registry and lists all matches, so you don't have
 to press F3 for each one like in Regedit. It can save them to a .reg file.
 Double-click that file to put the values back.
 
+![A search for x567 in HKCU\Software: 4 values in 3 keys, saved to a .reg file](docs/search.png)
+
 Period: 2026-12-26 .. 2026-12-31
 
 
@@ -14,12 +16,18 @@ Period: 2026-12-26 .. 2026-12-31
     build.bat         builds it with MinGW-w64 (set GCC_DIR if needed)
     test.ps1          tests it on a throwaway key
     LICENSE           MIT
+    docs\             the pictures on this page
 
 
 ## Virus scan
 
 VirusTotal, 2026-12-31: 0 of 68 scanners warn about winreggrab.exe 2.3.0.
 https://www.virustotal.com/gui/file/29b74f8fe680eadd8b92549affe14a82d6ad44cb121bca6119a3aa8b2425d0e2
+
+![The VirusTotal result for winreggrab.exe: 0 of 68, no security vendors flagged this file as malicious](docs/virustotal.png)
+
+The labels "detect-debug-environment" and "obfuscated" come from library code
+that MinGW adds to the exe, not from winreggrab.cpp.
 
 
 ## Use
