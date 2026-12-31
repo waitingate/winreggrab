@@ -16,6 +16,12 @@ Period: 2026-12-26 .. 2026-12-31
     LICENSE           MIT
 
 
+## Virus scan
+
+VirusTotal, 2026-12-31: 0 of 68 scanners warn about winreggrab.exe 2.3.0.
+https://www.virustotal.com/gui/file/29b74f8fe680eadd8b92549affe14a82d6ad44cb121bca6119a3aa8b2425d0e2
+
+
 ## Use
 
     winreggrab x567                  show matches
@@ -57,8 +63,8 @@ something went wrong.
 
 ## Notes
 
-It only reads the registry, and it won't overwrite a file that is already
-there.
+It only reads the registry, never goes online, and won't overwrite a file
+that is already there.
 
 If the name of a key matches, the whole key is saved with everything below
 it. If only a value matches, just that value is saved.
