@@ -41,7 +41,9 @@ that MinGW adds to the exe, not from winreggrab.cpp.
     winreggrab x567 -x HKCR\CLSID    skip a key
 
 Or double-click winreggrab.exe, type the text, and answer y if you want to
-save what it found.
+save what it found. Here it looks for a Windows setting:
+
+![The window after a double-click: WaitToKillServiceTimeout typed in, one value found, y typed to save it](docs/double_click.png)
 
 It looks in key names, value names and data. To look in only some of them
 (-v -d and -vd are the same):
@@ -67,6 +69,22 @@ The rest:
 
 For scripts, the exit code is 0 if it found something, 1 if not, 2 if
 something went wrong.
+
+
+## Common uses
+
+See what a removed program left behind, and save it before you delete it in
+Regedit:
+
+![A search for "old player" finds its own key and another key that still points to it](docs/leftovers.png)
+
+Find a number, here a port. With -e it has to be the whole name or data:
+
+![A search for 8080 finds Port = 0x1f90 (8080) and ProxyPort = 8080](docs/number.png)
+
+Read a saved file before you import it. This is what one looks like:
+
+![The file my.reg: three keys with their values](docs/saved_file.png)
 
 
 ## Notes
